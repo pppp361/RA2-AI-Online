@@ -1,0 +1,1157 @@
+//! Loading request, phase, lease, failure and progress regressions.
+
+use super::*;
+use crate::skirmish_launch::{
+    AiDifficulty, LaunchCountry, LaunchStartPosition, LaunchTeam, SkirmishAiSlot,
+    SkirmishLaunchMode, SkirmishLaunchOptions, SkirmishLocalSlot,
+};
+
+pub(super) fn test_launch_session(country: LaunchCountry) -> SkirmishLaunchSession {
+    SkirmishLaunchSession::from_rows(
+        SkirmishLaunchMode {
+            class: crate::skirmish_modes::MpModeClass::Battle,
+            id: 1,
+            ui_name_key: "GUI:Battle".to_string(),
+            tooltip_key: "STT:ModeBattle".to_string(),
+            override_file: "MPBattleMD.ini".to_string(),
+            map_filter: "standard".to_string(),
+            random_maps_allowed: true,
+            allies_allowed: true,
+            must_ally: false,
+        },
+        Some("mp01t4.map".to_string()),
+        vec![crate::skirmish_launch::SkirmishHumanSlot {
+            raw_slot_index: Some(0),
+            name: "Player".to_string(),
+            slot: SkirmishLocalSlot {
+                country,
+                country_random: false,
+                color_index: 0,
+                color_random: false,
+                start_position: LaunchStartPosition::Position(0),
+                team: LaunchTeam::None,
+            },
+            role: crate::skirmish_launch::LaunchHumanRole::from_observer(false),
+        }],
+        0,
+        vec![SkirmishAiSlot {
+            raw_slot_index: 1,
+            country: LaunchCountry::Russia,
+            country_random: false,
+            color_index: 1,
+            color_random: false,
+            start_position: LaunchStartPosition::Position(1),
+            team: LaunchTeam::None,
+            difficulty: AiDifficulty::Easy,
+        }],
+        SkirmishLaunchOptions::default(),
+    )
+}
+
+#[test]
+fn replay_install_uses_recorded_rules_and_keeps_skirmish_map_construction() {
+    use crate::rules::rule_policy::{BootstrapRuleProfile, RulePolicy};
+    use crate::sim::scenario_bootstrap::MatchLaunchDescriptor;
+    use crate::sim::scenario_session::{ExecutionTopology, ScenarioDescriptor, ScenarioGameMode};
+    use crate::sim::world::Simulation;
+    use crate::skirmish_modes::MpModeClass;
+
+    let session = test_launch_session(LaunchCountry::America);
+    let skirmish_rules = RulePolicy::stock_multiplayer();
+    let install = |raw_mode, recorded_policy: Option<RulePolicy>, expected_construction| {
+        let game_mode = ScenarioGameMode::from_game_mode(raw_mode);
+        let mut launch = MatchLaunchDescriptor::from_resolved(session.clone()).unwrap();
+        if let Some(policy) = recorded_policy {
+            launch = launch.with_rule_policy(policy);
+        }
+        let startup = LoadingStartup::Replay {
+            launch: Box::new(launch),
+            seed: crate::app::match_bootstrap::MatchSeed {
+                value: 73,
+                source: crate::app::match_bootstrap::MatchSeedSource::SavedScenario,
+                seed_authority_certifying: false,
+            },
+            game_mode,
+            native_id_prefix: 0,
+        };
+        let construction_rules = startup
+            .match_spec_for_construction(BootstrapRuleProfile::Multiplayer)
+            .rules();
+        assert_eq!(construction_rules, expected_construction);
+        let mut sim = Simulation::from_descriptor(&ScenarioDescriptor {
+            rule_policy: construction_rules,
+            ..Default::default()
+        });
+        crate::app::loading::init::install_startup_session_mode(&mut sim, &startup);
+        assert_eq!(sim.session().game_mode(), game_mode);
+        assert_eq!(
+            sim.session().execution_topology(),
+            ExecutionTopology::LocalOffline
+        );
+        assert_eq!(
+            sim.session().multiplayer_mode_class(),
+            Some(MpModeClass::Battle)
+        );
+        sim.session().rule_policy()
+    };
+    assert_eq!(
+        install(0, None, skirmish_rules),
+        RulePolicy::stock_campaign()
+    );
+    assert_eq!(install(5, None, skirmish_rules), skirmish_rules);
+    let custom_construction = skirmish_rules.with_uses_room_options(false);
+    let custom_live = custom_construction.with_bootstrap(BootstrapRuleProfile::Campaign);
+    assert_eq!(
+        install(5, Some(custom_live), custom_construction),
+        custom_live
+    );
+}
+
+#[test]
+fn authored_campaign_replay_uses_campaign_prefix_and_no_stock_seats() {
+    use crate::app::loading::fresh_scenario::{FreshScenarioFamily, FreshStartupProvenance};
+    use crate::app::match_bootstrap::{MatchSeed, MatchSeedSource};
+    use crate::map::campaign_manifest::CampaignManifest;
+    use crate::sim::scenario_bootstrap::AuthoredCampaignStart;
+    use crate::sim::scenario_session::ScenarioGameMode;
+
+    let dir =
+        crate::map::source::test_support::TestDirectory::new("authored-campaign-replay-summary");
+    let manifest_path = dir.path().join("campaign.ini");
+    std::fs::write(
+        &manifest_path,
+        b"[Stage Opening]\nMap=open.map\n[Roles Opening]\nLead=Americans\nWing=Americans\n[Grants Opening]\nWing.Russians=UnitsOnly",
+    ).unwrap();
+    let manifest = CampaignManifest::load(&manifest_path).unwrap();
+    let start =
+        AuthoredCampaignStart::from_stage(&manifest.stages[0], 0, 2, Default::default()).unwrap();
+    let policy = start.rule_policy();
+    let logical_map = "campaigns/test/open.map";
+    let local_map = dir
+        .path()
+        .join("relocated.map")
+        .to_string_lossy()
+        .into_owned();
+    let startup = LoadingStartup::AuthoredCampaignReplay {
+        start: Box::new(start),
+        logical_map: logical_map.into(),
+        local_map: local_map.clone(),
+        map_sha256: crate::util::sha256::sha256_hex(b"campaign scenario fixture"),
+        seed: MatchSeed {
+            value: 31,
+            source: MatchSeedSource::SavedScenario,
+            seed_authority_certifying: false,
+        },
+        native_id_prefix: 15,
+        game_mode: ScenarioGameMode::Wol,
+        game_speed: 4,
+    };
+    let source = crate::map::source::LoadedMapSource::Loose {
+        cache_lease: Default::default(),
+        path: local_map.clone().into(),
+        payload_len: 32,
+        source_sha256: crate::util::sha256::sha256_hex(b"campaign scenario fixture"),
+    };
+    let initial = MapLoadInitial::from_test_map_source(prefix_test_map(&[]), source);
+    let context = FreshScenarioLoadContextDescriptor::admit(
+        &startup,
+        initial.map_data(),
+        initial.map_source(),
+        &mut None,
+    )
+    .unwrap();
+    assert_eq!(context.family(), FreshScenarioFamily::Campaign);
+    assert_eq!(context.startup_provenance(), FreshStartupProvenance::Replay);
+    assert_eq!(context.match_seed(), 31);
+    assert!(startup.launch_session().is_none());
+    assert_eq!(startup.match_spec().rules(), policy);
+    assert_eq!(startup.authored_campaign_speed(), Some(4));
+    assert_eq!(startup.selected_map_file(), logical_map);
+    assert_eq!(startup.physical_map_file(), local_map);
+}
+
+#[test]
+fn failed_network_load_retries_its_shell_without_installing_an_offline_fallback() {
+    use crate::app::match_runtime::session::{MatchSession, NetworkReturnContext, SessionMode};
+    let mut session = MatchSession::default();
+    session.enter_network(NetworkReturnContext::LanLobby);
+    session
+        .accept_network_setup(
+            test_launch_session(LaunchCountry::America),
+            true,
+            Some(7),
+            false,
+        )
+        .unwrap();
+    session.set_network_start_seed(77).unwrap();
+    session.prepare_network_timing(2, || 0).unwrap();
+    let startup = session.freeze_network_start(77, None).unwrap();
+    let loading = LoadingSession::from_request(LoadingRequest::network(startup));
+    assert_eq!(
+        loading.failure_policy(),
+        LoadingFailurePolicy::RetryNetworkShell
+    );
+    assert_eq!(
+        session.return_to_network_lobby(),
+        Some(NetworkReturnContext::LanLobby)
+    );
+    assert_eq!(session.shell_mode(), Some(SessionMode::Lan));
+    assert!(session.network_setup().is_none());
+}
+
+struct TestClock(u32);
+
+impl crate::app::match_bootstrap::MatchSeedClock for TestClock {
+    fn low_u32(&mut self) -> u32 {
+        self.0
+    }
+
+    fn source(&self) -> crate::app::match_bootstrap::MatchSeedSource {
+        crate::app::match_bootstrap::MatchSeedSource::Controlled
+    }
+
+    fn seed_authority_certifying(&self) -> bool {
+        true
+    }
+}
+
+fn prepared_startup(
+    next: &mut u64,
+    seed: u32,
+) -> crate::app::match_bootstrap::PreparedMatchStartup {
+    let launch = test_launch_session(LaunchCountry::America);
+    let accepted = match crate::app::match_bootstrap::classify_startup_session(&launch) {
+        crate::app::match_bootstrap::StartupSessionClassification::AcceptedExplicitFixedBattle(
+            accepted,
+        ) => *accepted,
+        other => panic!("fixture was not accepted: {other:?}"),
+    };
+    let correlation = crate::app::match_bootstrap::allocate_match_correlation(next).unwrap();
+    crate::app::match_bootstrap::prepare_match_startup(correlation, accepted, &mut TestClock(seed))
+}
+
+pub(super) fn prepared_campaign() -> crate::app::match_bootstrap::PreparedCampaignStartup {
+    let ini = crate::rules::ini_parser::IniFile::from_str(
+        "[Battles]\n0=ALL1\n[ALL1]\nCD=2\nScenario=ALL01UMD.MAP\n",
+    );
+    let mut campaigns = crate::rules::campaigns::CampaignRegistry::default();
+    campaigns.apply_ini(&ini, &crate::rules::movies::MovieRegistry::default());
+    crate::app::match_bootstrap::prepare_campaign_startup(
+        &campaigns,
+        "ALL1",
+        1,
+        None,
+        None,
+        &mut TestClock(31),
+    )
+    .expect("synthetic campaign catalog admits a selected campaign")
+}
+
+#[test]
+fn admitted_network_start_preserves_canonical_humans_and_host_seed_in_fresh_loading() {
+    use crate::app::match_runtime::session::{MatchSession, NetworkReturnContext, SessionMode};
+    let mut launch = test_launch_session(LaunchCountry::America);
+    launch.opponents.clear();
+    launch.humans[0].slot.color_index = 6;
+    let mut guest = launch.humans[0].clone();
+    guest.name = "Guest".into();
+    guest.raw_slot_index = Some(1);
+    guest.slot.color_index = 1;
+    guest.slot.start_position = LaunchStartPosition::Position(1);
+    launch.humans.push(guest);
+    launch.local_player_index = 1;
+    let mut session = MatchSession::default();
+    session.enter_network(NetworkReturnContext::LanLobby);
+    session
+        .accept_network_setup(launch, false, Some(7), false)
+        .unwrap();
+    session.prepare_network_timing(2, || 0).unwrap();
+    let startup = session.freeze_network_start(0xabc123, None).unwrap();
+    let request = LoadingRequest::network(startup);
+    let initial = crate::app::loading::init::MapLoadInitial::from_test_map_source(
+        prefix_test_map(&[(0, 20, 24), (1, 42, 46)]),
+        crate::map::source::LoadedMapSource::Loose {
+            cache_lease: Default::default(),
+            path: std::path::PathBuf::from("mp01t4.map"),
+            payload_len: 23,
+            source_sha256: crate::util::sha256::sha256_hex(b"synthetic network map"),
+        },
+    );
+    let prepared = request.prepare_initial(initial).unwrap();
+    assert_eq!(prepared.context.match_seed(), 0xabc123);
+    assert_eq!(
+        prepared.context.startup_provenance(),
+        crate::app::loading::fresh_scenario::FreshStartupProvenance::NetworkAccepted
+    );
+    let launch = prepared.context.stock_offline_launch().session();
+    assert_eq!(launch.humans.len(), 2);
+    assert_eq!(launch.local_player_index, 1);
+    assert_eq!(launch.local_player().name, "Guest");
+    let markers =
+        selected_map_start_assignments(launch, Some(prepared.context.stock_offline_projection()));
+    assert_eq!(
+        markers
+            .iter()
+            .map(|marker| marker.participant)
+            .collect::<Vec<_>>(),
+        vec![LoadingParticipantId::Human(0), LoadingParticipantId::Local]
+    );
+    assert_eq!(session.shell_mode(), Some(SessionMode::Lan));
+    assert!(!session.host());
+}
+
+#[test]
+fn campaign_preparation_failure_retires_the_lease_with_shell_retry_policy() {
+    let mut assets = crate::app::process_assets::ProcessAssets::new(
+        crate::assets::asset_manager::MediaArchiveMode::STOCK_DIGITAL,
+        false,
+    );
+    assets.return_from_loading(AssetManager::from_loose_root_for_test(&std::env::temp_dir()));
+    let mut audio = test_audio();
+    let mut loading = LoadingScreen::default();
+    let mut startup = crate::app::match_runtime::startup::MatchStartup::default();
+    for consume_during_preparation in [false, true] {
+        loading.begin(
+            &mut startup,
+            &mut assets,
+            &mut audio,
+            LoadingSession::from_request(LoadingRequest::campaign(prepared_campaign())),
+            10,
+        );
+        // Capture disposition while the immutable campaign request is still
+        // present: preparation can consume the slot before reporting failure.
+        let policy = loading.attempt().unwrap().failure_policy();
+        assert_eq!(policy, LoadingFailurePolicy::RetryCampaignShell);
+        if consume_during_preparation {
+            let err = prepare_loading_session(
+                &mut assets,
+                &mut test_audio(),
+                &mut Default::default(),
+                None,
+                loading.take_attempt().unwrap(),
+                true,
+                None,
+                None,
+            )
+            .err()
+            .expect("missing config fails before a scenario can install");
+            assert!(err.to_string().contains("missing game config"));
+        }
+        assert_eq!(
+            loading.retire_failed(&mut startup, &mut assets, policy),
+            LoadingFailurePolicy::RetryCampaignShell,
+        );
+        assert!(!loading.is_loading() && assets.is_available() && !assets.is_leased());
+        assert!(startup.accepted().is_none());
+    }
+}
+
+pub(super) fn unverified_seed(value: u32) -> crate::app::match_bootstrap::MatchSeed {
+    crate::app::match_bootstrap::MatchSeed {
+        value,
+        source: crate::app::match_bootstrap::MatchSeedSource::Controlled,
+        seed_authority_certifying: false,
+    }
+}
+
+fn prefix_test_map(starts: &[(u8, u16, u16)]) -> crate::map::map_file::MapFile {
+    let mut map =
+        crate::map::rmg::emit::empty_map_file(&crate::map::rmg::RmgOptions::default(), 32, 32);
+    map.waypoints.extend(starts.iter().map(|&(slot, rx, ry)| {
+        (
+            u32::from(slot),
+            crate::map::waypoints::Waypoint {
+                index: u32::from(slot),
+                rx,
+                ry,
+            },
+        )
+    }));
+    map
+}
+
+fn accepted_random_map_with_starts(
+    selected_map_file: &str,
+    preview_waypoints: &[(u8, u16, u16)],
+    staged_starts: &[(u8, u16, u16)],
+) -> crate::app::shell_random_map::AcceptedRandomMapLaunch {
+    let mut retention = crate::app::shell_random_map::RandomMapGenerationRetention::default();
+    retention.finish_generation(crate::map::rmg::GeneratedMap {
+        map_file: prefix_test_map(preview_waypoints),
+        construction_trace: crate::map::rmg::RmgConstructionTrace::default(),
+        start_waypoints: staged_starts.to_vec(),
+        stages_run: Vec::new(),
+        unfilled_start_slots: 0,
+        fairness: None,
+    });
+    retention.accept_setup(selected_map_file);
+    retention
+        .take_acceptance_for_loading(Some(selected_map_file))
+        .expect("matching accepted random-map fixture")
+}
+
+pub(super) fn test_audio() -> crate::app::audio_runtime::AppAudioRuntime {
+    crate::app::audio_runtime::AppAudioRuntime::without_outputs_for_test(
+        crate::audio::theme::ThemeRuntime::default(),
+        crate::audio::theme::ThemeGates {
+            launcher_audio_available: true,
+            startup_suppressed: false,
+        },
+    )
+}
+
+#[test]
+fn loading_rows_draw_their_own_country_insignia_file() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let rules =
+        crate::rules::ruleset::RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+            "[Countries]\n0=Americans\n1=Custom\n[Custom]\nFile.Flag=MyFlag.PCX\n",
+        ))
+        .expect("insignia country rules parse");
+    assert_eq!(
+        super::loading_row_insignia(Some(&rules), None, 1).as_deref(),
+        Some("myflag.pcx")
+    );
+    assert_eq!(
+        super::loading_row_insignia(Some(&rules), Some(LoadingArtVariant::Americans), 0).as_deref(),
+        Some("usai.pcx")
+    );
+    // An observer row carries no Country selection, so the stock `-3` chain
+    // (obsi.pcx) still decides.
+    assert_eq!(
+        super::loading_row_insignia(Some(&rules), Some(LoadingArtVariant::Observer), 0),
+        None
+    );
+}
+
+#[test]
+fn extended_country_identity_survives_without_stock_loading_art() {
+    // Human/AI creation indexes the full HouseType registry, while native
+    // stock loading art/insignia stop at9 (5534CE/4E3671).
+    for index in [10, 13, 14] {
+        let country = LaunchCountry::from_country_index(index);
+        let request = LoadingRequest::unverified_legacy_skirmish(
+            test_launch_session(country),
+            unverified_seed(1),
+        );
+        let session = LoadingSession::from_request(request);
+        assert_eq!(
+            session
+                .stage
+                .startup()
+                .launch_session()
+                .unwrap()
+                .local_slot()
+                .country,
+            country
+        );
+        let native = session.native.as_ref().unwrap();
+        assert_eq!(native.variant, NativeLoadingArt::StockOffline(None));
+        assert!(native.progress_row.participants[0].variant.is_none());
+        assert_eq!(native.local_side_index, -1);
+    }
+}
+
+#[test]
+fn ctor_only_country_side_uses_nonzero_loading_text_scheme() {
+    let schemes = [
+        ColorSchemeEntry {
+            name: "AlliedLoad".into(),
+            hsv: [1, 255, 255],
+        },
+        ColorSchemeEntry {
+            name: "SovietLoad".into(),
+            hsv: [127, 255, 255],
+        },
+    ];
+    let ramps = HouseColorRamps::from_schemes(&schemes);
+    let mut native = NativeLoadingScreenState::standard_skirmish(
+        None,
+        -1,
+        HouseColorIndex(0),
+        LoadingProgressRowSnapshot::default(),
+        NativeLoadingProgressCadence::SelectedMap,
+    );
+    native.resolve_player_colors(&schemes, &ramps);
+    assert_eq!(native.text_rgb, normalize_rgb(hsv_to_rgb(schemes[1].hsv)));
+}
+
+#[test]
+fn gsi_04_12_generated_prefix_uses_accepted_staging_once() {
+    use crate::map::map_file::MapCell;
+
+    let selected = "RandMap.Sed";
+    let staged = [(0, 70, 70)];
+    let preview_waypoints = [(0, 110, 110), (1, 130, 110)];
+    let regenerated = [(0, 70, 90), (1, 90, 90)];
+    let mut launch = test_launch_session(LaunchCountry::America);
+    launch.selected_map_file = Some(selected.to_string());
+    let accepted = accepted_random_map_with_starts(selected, &preview_waypoints, &staged);
+    let mut regenerated_map =
+        crate::map::rmg::emit::empty_map_file(&crate::map::rmg::RmgOptions::default(), 100, 100);
+    regenerated_map
+        .waypoints
+        .extend(regenerated.iter().map(|&(slot, rx, ry)| {
+            (
+                u32::from(slot),
+                crate::map::waypoints::Waypoint {
+                    index: u32::from(slot),
+                    rx,
+                    ry,
+                },
+            )
+        }));
+    regenerated_map.cells = [(60, 60), (60, 140), (140, 60), (140, 140)]
+        .into_iter()
+        .map(|(rx, ry)| MapCell {
+            legacy_ice_byte: 0,
+            rx,
+            ry,
+            tile_index: 0,
+            sub_tile: 0,
+            z: 0,
+        })
+        .collect();
+    let initial = crate::app::loading::init::MapLoadInitial::from_test_map_source(
+        regenerated_map,
+        crate::map::source::LoadedMapSource::Generated {
+            seed_name: selected.to_ascii_lowercase(),
+            seed_source: None,
+        },
+    );
+    let request =
+        LoadingRequest::unverified_legacy_skirmish(launch.clone(), unverified_seed(0x1212))
+            .with_accepted_random_map(Some(accepted));
+
+    let prepared = request.prepare_initial(initial).unwrap();
+    let context = &prepared.context;
+    let initial = &prepared.initial;
+    let request = &prepared.request;
+    let projection = context.stock_offline_projection();
+    let final_starts = projection
+        .final_gathered_starts()
+        .iter()
+        .map(|waypoint| (waypoint.index as u8, waypoint.rx, waypoint.ry))
+        .collect::<Vec<_>>();
+    assert_eq!(final_starts.len(), 2);
+    assert_eq!(final_starts[0], staged[0]);
+    let gathered_fallback = final_starts[1];
+    assert!(
+        !staged.contains(&gathered_fallback)
+            && !preview_waypoints.contains(&gathered_fallback)
+            && !regenerated.contains(&gathered_fallback),
+        "deficient Gather must add a distinct temporary start"
+    );
+    assert_ne!(final_starts, preview_waypoints);
+    assert_ne!(final_starts, regenerated);
+    let active_starts =
+        crate::map::waypoints::multiplayer_start_waypoints(projection.active_scenario_waypoints())
+            .into_iter()
+            .map(|waypoint| (waypoint.index as u8, waypoint.rx, waypoint.ry))
+            .collect::<Vec<_>>();
+    assert_eq!(active_starts, staged);
+
+    let assignments = selected_map_start_assignments(&launch, Some(projection));
+    let composition = build_random_map_loading_composition(
+        &launch,
+        None,
+        [800, 600],
+        crate::ui::shell::geom::RETAIL_SCALE,
+        Some(DecodedPreview {
+            width: 300,
+            height: 100,
+            rgba: vec![255; 300 * 100 * 4],
+        }),
+        initial.map_data(),
+        projection.active_scenario_waypoints(),
+        &assignments,
+    );
+    assert_eq!(
+        composition
+            .markers
+            .iter()
+            .map(|marker| {
+                (
+                    marker.waypoint.index as u8,
+                    marker.waypoint.rx,
+                    marker.waypoint.ry,
+                )
+            })
+            .collect::<Vec<_>>(),
+        staged,
+        "random loading markers read the active Scenario staging copy"
+    );
+
+    let staged_session = crate::app::loading::init::scenario_start_waypoints_for_load(
+        initial.map_data(),
+        Some(projection),
+    );
+    let regenerated_session =
+        crate::app::loading::init::scenario_start_waypoints_for_load(initial.map_data(), None);
+    assert_eq!(
+        staged_session
+            .iter()
+            .map(|(&index, &(rx, ry))| (index as u8, rx, ry))
+            .collect::<Vec<_>>(),
+        staged
+    );
+    assert_ne!(staged_session, regenerated_session);
+    let gathered_session = final_starts
+        .iter()
+        .map(|&(index, rx, ry)| (u32::from(index), (rx, ry)))
+        .collect();
+    assert_ne!(
+        staged_session, gathered_session,
+        "the active Scenario table excludes Gather-only fallback starts"
+    );
+    let staged_sim = crate::sim::world::Simulation::from_descriptor(
+        &crate::sim::scenario_session::ScenarioDescriptor {
+            seed: 0x1212,
+            map_width: 256,
+            map_height: 256,
+            mp_start_waypoints: staged_session,
+            ..Default::default()
+        },
+    );
+    let regenerated_sim = crate::sim::world::Simulation::from_descriptor(
+        &crate::sim::scenario_session::ScenarioDescriptor {
+            seed: 0x1212,
+            map_width: 256,
+            map_height: 256,
+            mp_start_waypoints: regenerated_session,
+            ..Default::default()
+        },
+    );
+    let gathered_sim = crate::sim::world::Simulation::from_descriptor(
+        &crate::sim::scenario_session::ScenarioDescriptor {
+            seed: 0x1212,
+            map_width: 256,
+            map_height: 256,
+            mp_start_waypoints: gathered_session,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        staged_sim
+            .session()
+            .mp_start_waypoints()
+            .iter()
+            .map(|(&index, &(rx, ry))| (index as u8, rx, ry))
+            .collect::<Vec<_>>(),
+        staged
+    );
+    assert_ne!(staged_sim.state_hash(), gathered_sim.state_hash());
+    assert_ne!(staged_sim.state_hash(), regenerated_sim.state_hash());
+    assert!(
+        request.accepted_rmg_start_staging.is_none(),
+        "accepted setup staging transfers exactly once"
+    );
+    assert!(
+        request.random_map_preview().is_some(),
+        "presentation preview remains available to loading composition"
+    );
+}
+
+#[test]
+fn gsi_04_12_stock_ffa_preview_can_only_supply_loading_fallback_pixels() {
+    use crate::map::map_file::MapCell;
+    use crate::map::waypoints::Waypoint;
+
+    let mut launch = test_launch_session(LaunchCountry::America);
+    launch.mode = SkirmishLaunchMode {
+        class: crate::skirmish_modes::MpModeClass::FreeForAll,
+        id: 2,
+        ui_name_key: "GUI:FreeForAll".to_string(),
+        tooltip_key: "STT:ModeFreeForAll".to_string(),
+        override_file: "MPFreeForAllMD.ini".to_string(),
+        map_filter: "standard".to_string(),
+        random_maps_allowed: true,
+        allies_allowed: false,
+        must_ally: false,
+    };
+    launch.selected_map_file = Some("RandMap.Sed".to_string());
+
+    let mut map =
+        crate::map::rmg::emit::empty_map_file(&crate::map::rmg::RmgOptions::default(), 100, 100);
+    map.cells = vec![
+        MapCell {
+            legacy_ice_byte: 0,
+            rx: 60,
+            ry: 60,
+            tile_index: 0,
+            sub_tile: 0,
+            z: 0,
+        },
+        MapCell {
+            legacy_ice_byte: 0,
+            rx: 60,
+            ry: 140,
+            tile_index: 0,
+            sub_tile: 0,
+            z: 0,
+        },
+        MapCell {
+            legacy_ice_byte: 0,
+            rx: 140,
+            ry: 60,
+            tile_index: 0,
+            sub_tile: 0,
+            z: 0,
+        },
+    ];
+    map.waypoints.insert(
+        0,
+        Waypoint {
+            index: 0,
+            rx: 70,
+            ry: 70,
+        },
+    );
+    map.waypoints.insert(
+        1,
+        Waypoint {
+            index: 1,
+            rx: 90,
+            ry: 70,
+        },
+    );
+    map.waypoints.insert(
+        2,
+        Waypoint {
+            index: 2,
+            rx: 70,
+            ry: 90,
+        },
+    );
+    let mut launch_map =
+        crate::map::rmg::emit::empty_map_file(&crate::map::rmg::RmgOptions::default(), 100, 100);
+    launch_map.cells = map.cells.clone();
+    let active_scenario_waypoints = map.waypoints.clone();
+    let generated = crate::map::rmg::GeneratedMap {
+        map_file: map,
+        construction_trace: crate::map::rmg::RmgConstructionTrace::default(),
+        start_waypoints: vec![(0, 70, 70), (1, 90, 70), (2, 70, 90)],
+        stages_run: Vec::new(),
+        unfilled_start_slots: 0,
+        fairness: None,
+    };
+    let _request =
+        LoadingRequest::unverified_legacy_skirmish(launch.clone(), unverified_seed(0x4567))
+            .with_random_map_preview(Some(generated));
+    let assignments = selected_map_start_assignments(&launch, None);
+    assert!(
+        assignments.is_empty(),
+        "only the launch-time `.SED` regeneration may resolve participants"
+    );
+    let preview = DecodedPreview {
+        width: 300,
+        height: 100,
+        rgba: vec![255; 300 * 100 * 4],
+    };
+    let composition = build_random_map_loading_composition(
+        &launch,
+        None,
+        [800, 600],
+        crate::ui::shell::geom::RETAIL_SCALE,
+        Some(preview),
+        &launch_map,
+        &active_scenario_waypoints,
+        &assignments,
+    );
+    let prepared = composition.preview.expect("FFA retained preview");
+    assert_eq!(
+        prepared
+            .image
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| **pixel == [0, 0, 0, 255])
+            .count(),
+        3 * 4 * 4,
+        "all three valid FFA starts are burned black"
+    );
+    assert!(composition.markers.is_empty());
+}
+
+#[test]
+fn saved_load_retires_fresh_receipt_and_admits_restored_exact_steps() {
+    use crate::app::match_runtime::startup::MatchStartup;
+    let mut next = 1;
+    let prior = prepared_startup(&mut next, 0x1111_2222);
+    let mut warm = MatchStartup::default();
+    warm.begin(Some(prior.correlation));
+    let simulation = crate::sim::world::Simulation::with_seed(u64::from(prior.seed.value));
+    warm.acknowledge(prior.clone(), Some(&simulation), true)
+        .unwrap();
+
+    // A cold menu and an outgoing accepted match reach the same successful
+    // saved-world commit. Neither may expose the prior map's L0 afterward.
+    for mut authority in [MatchStartup::default(), warm] {
+        authority.acknowledge_saved_load(None);
+        assert!(authority.startup().is_none());
+        assert!(authority.receipt().is_none());
+        assert!(authority.admits_ordinary_tick());
+        assert!(authority.admits_exact_step());
+
+        let restored = authority.clone();
+        assert!(
+            authority
+                .acknowledge(prior.clone(), Some(&simulation), true)
+                .is_err()
+        );
+        assert_eq!(
+            authority, restored,
+            "stale fresh-load completion cannot replace saved admission"
+        );
+        authority.clear();
+        assert!(!authority.admits_exact_step());
+        authority.acknowledge_saved_load(None);
+        authority.begin(Some(prior.correlation));
+        assert!(
+            !authority.admits_exact_step(),
+            "a new loading attempt retires saved admission"
+        );
+    }
+}
+
+/// Startup absence and a lost loading lease both rebuild from the retained
+/// launch policy, never the harness argv. Distinct MAPSMD entries make a policy
+/// reset observable through production archive loading and lookup.
+#[test]
+fn absent_and_lost_loading_managers_preserve_media_policy() {
+    use crate::assets::asset_manager::MediaArchiveMode;
+    use crate::map::source::test_support::{TestDirectory, make_new_format_mix_bytes};
+
+    let dir = TestDirectory::new("media-recovery-Cd-path");
+    let empty = make_new_format_mix_bytes(&[]);
+    for name in [
+        "ra2md.mix",
+        "ra2.mix",
+        "cachemd.mix",
+        "cache.mix",
+        "localmd.mix",
+        "local.mix",
+        "conqmd.mix",
+        "conquer.mix",
+        "cameomd.mix",
+        "cameo.mix",
+        "multimd.mix",
+        "movmd03.mix",
+    ] {
+        dir.write(name, &empty);
+    }
+    dir.write(
+        "mapsmd03.mix",
+        &make_new_format_mix_bytes(&[("stock.bin", b"stock")]),
+    );
+    dir.write(
+        "mapsmd01.mix",
+        &make_new_format_mix_bytes(&[("wildcard.bin", b"wildcard")]),
+    );
+    dir.write("rulesmd.ini", b"[General]\nBuildSpeed=.7\n");
+    dir.write("artmd.ini", b"[Test]\n");
+    dir.write(
+        "soundmd.ini",
+        b"[SoundList]\n0=StartupCue\n[StartupCue]\nSounds=cue\n",
+    );
+    dir.write(
+        "evamd.ini",
+        b"[DialogList]\n0=EVA_Test\n[EVA_Test]\nAllied=cue\n",
+    );
+    // Valid empty v1 index is enough to distinguish disabled from selected.
+    dir.write("audio.idx", &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    dir.write("audio.bag", b"retained bag");
+    for (mode, audio_enabled) in [
+        (MediaArchiveMode::STOCK_DIGITAL, false),
+        (MediaArchiveMode::CdWildcard, true),
+    ] {
+        let mut owner = crate::app::process_assets::ProcessAssets::new(mode, audio_enabled);
+        let mut original_sounds = None;
+        let mut session = LoadingSession::from_request(LoadingRequest::unverified_legacy_skirmish(
+            test_launch_session(LaunchCountry::America),
+            unverified_seed(1),
+        ));
+        for lost_lease in [false, true] {
+            if lost_lease {
+                session.job.retire(&mut owner);
+                // Exercise the actual leased-but-lost recovery branch.
+                drop(owner.lease_for_loading().unwrap());
+                assert!(owner.is_leased());
+                session = LoadingSession::from_request(LoadingRequest::unverified_legacy_skirmish(
+                    test_launch_session(LaunchCountry::America),
+                    unverified_seed(1),
+                ));
+            }
+            ensure_session_job_asset_manager(&mut owner, &mut session, Some(dir.path().to_owned()))
+                .expect("production archive reconstruction");
+            let sounds = owner
+                .native_rules()
+                .expect("recovery creates Rules before preparation")
+                .fixed_sounds();
+            if let Some(original) = &original_sounds {
+                assert!(
+                    std::sync::Arc::ptr_eq(original, sounds),
+                    "lost manager must not replace catalog or Rules"
+                );
+            } else {
+                original_sounds = Some(std::sync::Arc::clone(sounds));
+            }
+            let catalog = owner.audio_catalog().unwrap();
+            assert!(
+                std::ptr::eq(catalog.sounds(), sounds.as_ref()),
+                "playback and Rules share the allocation"
+            );
+            assert!(catalog.sounds().get("StartupCue").is_some());
+            assert_eq!(catalog.index().is_some(), audio_enabled);
+            assert_eq!(
+                catalog
+                    .eva()
+                    .get("EVA_Test", crate::rules::sound_ini::EvaSide::Allied),
+                Some("cue")
+            );
+            let manager = session.job.asset_manager.as_ref().unwrap();
+            assert_eq!(manager.get_ref("stock.bin"), Some(b"stock".as_slice()));
+            assert_eq!(
+                manager.contains("wildcard.bin"),
+                mode == MediaArchiveMode::CdWildcard
+            );
+            assert_eq!(owner.media_archive_mode(), mode);
+            assert!(!owner.is_leased());
+        }
+        session.job.retire(&mut owner);
+        assert!(owner.is_available());
+    }
+}
+
+#[test]
+fn native_loading_percentage_controls_and_completion_match_original() {
+    let corpus: serde_json::Value =
+        crate::test_fixture::json("tools/storage_oracle/lan_lobby.json").clone();
+    for row in corpus["loading_wait_progress"].as_array().unwrap() {
+        let mut launch = test_launch_session(LaunchCountry::America);
+        let template = launch.humans[0].clone();
+        launch.humans = (0..row["count"].as_u64().unwrap() as usize)
+            .map(|index| {
+                let mut human = template.clone();
+                human.name = format!("Player{index}");
+                human.raw_slot_index = Some(index as u8);
+                human
+            })
+            .collect();
+        let mut rows = LoadingProgressRowSnapshot::from_launch_session(
+            &launch,
+            crate::rules::skirmish_colors::SkirmishColorMode::VANILLA,
+        );
+        let mut local = LoadingProgressState::standard_skirmish();
+        for update in row["updates"].as_array().unwrap() {
+            let index = update[0].as_u64().unwrap() as usize;
+            let percent = update[1].as_i64().unwrap() as i32;
+            if index == 0 {
+                local.advance_progress(percent as u32);
+            } else {
+                // This corpus exercises native SetPercent643C94..643CC9 and
+                // the original average/wait controls, including signed values
+                // after100. The network row's VERA terminal latch is a separate
+                // transport policy, covered by the real-UDP loading test.
+                rows.participants[index]
+                    .remote_progress
+                    .as_mut()
+                    .unwrap()
+                    .set_percent(f64::from(percent));
+            }
+        }
+        for (index, expected) in row["values"].as_array().unwrap().iter().enumerate() {
+            let actual = rows.participants[index]
+                .remote_progress
+                .as_ref()
+                .unwrap_or(&local)
+                .current_value();
+            assert_eq!(actual, expected.as_f64().unwrap());
+        }
+        let fraction = rows.total_fraction(&local);
+        let expected = row["fraction"].as_f64().unwrap();
+        // Native x87 averages retain intermediate precision; integer packet
+        // values cannot reach that sub-ULP gap at the0.9995 admission boundary.
+        assert!((fraction - expected).abs() <= expected.abs().max(1.0) * f64::EPSILON * 2.0);
+        let mut wait = NetworkLoadWait::new(10, fraction);
+        assert_eq!(
+            wait.poll(10, fraction) == NetworkLoadPoll::Complete,
+            row["complete"].as_bool().unwrap()
+        );
+    }
+}
+
+#[test]
+fn network_loading_wait_resends_rearms_on_regression_and_expires_before_completion() {
+    let mut wait = NetworkLoadWait::new(0, 0.5);
+    assert_eq!(wait.poll(299, 0.5), NetworkLoadPoll::Pending);
+    assert_eq!(wait.poll(300, 0.5), NetworkLoadPoll::ReportProgress);
+    assert_eq!(wait.poll(359, 0.5), NetworkLoadPoll::Pending);
+    assert_eq!(wait.poll(360, 0.5), NetworkLoadPoll::ReportProgress);
+    assert_eq!(wait.poll(1000, 0.75), NetworkLoadPoll::ReportProgress);
+    assert_eq!(wait.poll(1001, 0.5), NetworkLoadPoll::Pending);
+    assert_eq!(wait.poll(8200, 0.5), NetworkLoadPoll::ReportProgress);
+    assert_eq!(wait.poll(8201, 1.0), NetworkLoadPoll::TimedOut);
+    let mut unchanged = NetworkLoadWait::new(0, 0.5);
+    assert_eq!(unchanged.poll(3600, 0.5), NetworkLoadPoll::TimedOut);
+}
+
+/// A two-human network start whose remote player is still loading; returns the
+/// local and remote House ids.
+fn network_load_with_remote_peer(
+    context: crate::app::match_runtime::session::NetworkReturnContext,
+) -> (
+    crate::app::match_runtime::session::MatchSession,
+    MapLoadResult,
+    crate::sim::intern::InternedId,
+    crate::sim::intern::InternedId,
+) {
+    let mut launch = test_launch_session(LaunchCountry::America);
+    launch.opponents.clear();
+    launch.ai_player_count = 0;
+    let mut remote = launch.humans[0].clone();
+    remote.name = "Remote".into();
+    remote.raw_slot_index = Some(1);
+    remote.slot.color_index = 1;
+    remote.slot.start_position = LaunchStartPosition::Position(1);
+    launch.humans.push(remote);
+    let rules = crate::rules::ruleset::RuleSet::from_ini(
+        &crate::rules::ini_parser::IniFile::from_str("[Countries]\n0=Americans\n"),
+    )
+    .unwrap();
+    let descriptor =
+        crate::sim::scenario_bootstrap::MatchLaunchDescriptor::from_resolved(launch.clone())
+            .unwrap();
+    let mut sim = crate::sim::world::Simulation::new();
+    crate::sim::scenario_bootstrap::initialize_skirmish_launch_houses(
+        &mut sim,
+        &Default::default(),
+        &rules,
+        &descriptor,
+    );
+    let local = sim.interner().get("Player").unwrap();
+    let peer = sim.interner().get("Remote").unwrap();
+    let mut session = crate::app::match_runtime::session::MatchSession::default();
+    session.enter_network(context);
+    session
+        .accept_network_setup(launch, true, Some(7), false)
+        .unwrap();
+    session.prepare_network_timing(2, || 0).unwrap();
+    let mut result = super::super::transitions::fallback_map_load_result();
+    result.scenario.startup = session.freeze_network_start(1, None).unwrap();
+    result.scenario.simulation = Some(sim);
+    (session, result, local, peer)
+}
+
+#[test]
+fn loading_timeout_retires_only_live_peer_and_flags_existing_house_before_install() {
+    let (mut session, mut result, local, peer) = network_load_with_remote_peer(
+        crate::app::match_runtime::session::NetworkReturnContext::LanLobby,
+    );
+    assert!(!session.retire_cooperative_start_on_timeout(&[1]));
+    let notices = apply_network_loading_disconnects(&mut session, &mut result, &[1]);
+    assert_eq!(
+        notices,
+        vec![
+            crate::app::match_runtime::network_match::ConnectionDestroyed {
+                owner: peer,
+                key: "TXT_CONNECTION_LOST",
+                player: None,
+            }
+        ]
+    );
+    assert_eq!(session.network_connected_source_indices(), &[0]);
+    assert_eq!(
+        result
+            .scenario
+            .startup
+            .launch_session()
+            .unwrap()
+            .humans
+            .len(),
+        2
+    );
+    let sim = result.scenario.simulation.as_ref().unwrap();
+    assert!(sim.houses()[&peer].is_to_die());
+    // DestroyConnection's line names the House by its own +0x1602A.
+    assert_eq!(
+        sim.houses()[&peer].ui_name(),
+        &crate::sim::house_state::HouseUiName::Handle("Remote".into())
+    );
+    assert!(!sim.houses()[&local].is_to_die());
+    assert_eq!(sim.session().current_house(), Some(local));
+    assert!(apply_network_loading_disconnects(&mut session, &mut result, &[1]).is_empty());
+}
+
+#[test]
+fn accept_network_loading_progress_row_latches_terminal_percent_against_delayed_lower_report() {
+    use crate::app::match_runtime::session::{MatchSession, NetworkReturnContext};
+
+    let mut session = MatchSession::default();
+    session.enter_network(NetworkReturnContext::LanLobby);
+    let base = test_launch_session(LaunchCountry::America);
+    let launch = SkirmishLaunchSession::from_rows(
+        base.mode,
+        base.selected_map_file,
+        vec![
+            base.humans[0].clone(),
+            crate::skirmish_launch::SkirmishHumanSlot {
+                raw_slot_index: Some(1),
+                name: "Guest".to_string(),
+                slot: SkirmishLocalSlot {
+                    country: LaunchCountry::Russia,
+                    country_random: false,
+                    color_index: 1,
+                    color_random: false,
+                    start_position: LaunchStartPosition::Position(1),
+                    team: LaunchTeam::None,
+                },
+                role: crate::skirmish_launch::LaunchHumanRole::from_observer(false),
+            },
+        ],
+        1,
+        vec![],
+        SkirmishLaunchOptions::default(),
+    );
+    session
+        .accept_network_setup(launch, false, Some(7), false)
+        .unwrap();
+    session.set_network_start_seed(77).unwrap();
+    session.prepare_network_timing(2, || 0).unwrap();
+    session.freeze_network_start(77, None).unwrap();
+    let mut rows = LoadingProgressRowSnapshot::from_launch_session(
+        session.network_setup().unwrap(),
+        crate::rules::skirmish_colors::SkirmishColorMode::VANILLA,
+    );
+    assert!(accept_network_loading_progress_row(&session, &mut rows, 0, 100));
+    assert_eq!(
+        rows.participants[0]
+            .remote_progress
+            .as_ref()
+            .unwrap()
+            .current_percent(),
+        100.0
+    );
+    assert!(!accept_network_loading_progress_row(&session, &mut rows, 0, 98));
+    assert_eq!(
+        rows.participants[0]
+            .remote_progress
+            .as_ref()
+            .unwrap()
+            .current_percent(),
+        100.0
+    );
+    let mut fresh = LoadingProgressRowSnapshot::from_launch_session(
+        session.network_setup().unwrap(),
+        crate::rules::skirmish_colors::SkirmishColorMode::VANILLA,
+    );
+    assert!(
+        accept_network_loading_progress_row(&session, &mut fresh, 0, 98),
+        "new attempt resets terminal state"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[path = "campaign_miner_tests.rs"]
+mod campaign_miner;

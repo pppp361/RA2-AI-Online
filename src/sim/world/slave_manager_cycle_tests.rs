@@ -1,0 +1,944 @@
+//! A Yuri slave refinery's harvest cycle through the production frame
+//! (`advance_tick`) on the oracle replay's scene
+//! (`slave_manager_oracle_tests::row_scene`): the manager leaving state 0,
+//! DeploySlaves, the slaves walking to ore, digging one level per
+//! `HarvestRate`, carrying the load home, paying it and going back out. The
+//! per-step behaviour is pinned row by row against gamemd in
+//! `slave_manager_oracle_tests`; these pin how the steps compose over frames.
+
+use super::harvest_field_oracle_tests::registry;
+use super::slave_manager_oracle_tests::{SlaveScene, row_scene, row_scene_edited};
+use crate::sim::combat::{EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags};
+use crate::sim::command::{Command, CommandEnvelope};
+use crate::sim::components::NavTargetRef;
+use crate::sim::mission::MissionType;
+use crate::sim::ore_growth::OreGrowthConfig;
+use crate::sim::slave_manager::{ManagerState, SlaveState};
+use crate::sim::world::SimSoundEvent;
+use crate::sim::world::command_schedule::queue_command;
+use crate::sim::world::command_schedule::take_due_commands;
+use crate::sim::world::rally_cell_input::factory_rally_cell_input;
+use crate::sim::world::sim_navigation_rebuild::path_grid_snapshot;
+use crate::sim::world::world_commands::can_issue_local_command;
+use crate::sim::world::world_commands::takes_rally_point;
+
+fn frame(s: &mut SlaveScene) {
+    let grid = path_grid_snapshot(&s.scene.sim.map.path_grid);
+    let commands = take_due_commands(&s.scene.sim.session, &mut s.scene.sim.pending_commands);
+    s.scene.sim.advance_tick(
+        &commands,
+        Some(&s.scene.rules),
+        grid.as_deref(),
+        Some(registry()),
+        67,
+    );
+}
+
+/// A built refinery (manager state 0) holding `count` slaves inside, with a
+/// density-5 ore patch east of it and no growth.
+fn refinery_with_slaves(count: usize) -> SlaveScene {
+    let slaves: Vec<_> = (0..count)
+        .map(|_| serde_json::json!({"state": 0, "cell": [13, 13], "limbo": true}))
+        .collect();
+    let mut s = row_scene(&serde_json::json!({
+        "name": "cycle",
+        "manager_state": 0,
+        "nodes": slaves,
+        "ore": [
+            [17, 13, 0, 0, 5], [18, 13, 0, 0, 5], [17, 14, 0, 0, 5],
+            [18, 14, 0, 0, 5], [17, 12, 0, 0, 5], [18, 12, 0, 0, 5],
+        ],
+    }));
+    s.scene.sim.ore_growth_config = OreGrowthConfig::disabled();
+    s
+}
+
+fn node_states(s: &SlaveScene) -> Vec<SlaveState> {
+    s.scene
+        .sim
+        .substrate.slave_managers.get(s.master)
+        .unwrap()
+        .nodes()
+        .iter()
+        .map(|node| node.state())
+        .collect()
+}
+
+fn manager_state(s: &SlaveScene) -> ManagerState {
+    s.scene
+        .sim
+        .substrate.slave_managers.get(s.master)
+        .unwrap()
+        .state()
+}
+
+/// Event IDLE's Unit gate (`0x004C7655..0x004C765F`) stands before the slave
+/// reset (`0x004C769C..0x004C76AC`): Stop on a selected slave refinery
+/// leaves its manager and its working slaves alone.
+#[test]
+fn stop_on_a_slave_refinery_leaves_its_slaves_working() {
+    let mut s = refinery_with_slaves(3);
+    for _ in 0..21 {
+        frame(&mut s);
+    }
+    let nodes = node_states(&s);
+    assert_eq!(nodes, vec![SlaveState::Scanning; 3]);
+    let stop = Command::Stop {
+        entity_id: s.master,
+    };
+    assert!(
+        s.scene
+            .sim
+            .apply_command("Americans", &stop, Some(&s.scene.rules))
+    );
+    assert_eq!(manager_state(&s), ManagerState::Working);
+    assert_eq!(node_states(&s), nodes);
+}
+
+fn manager_state_of(s: &SlaveScene, holder: u64) -> ManagerState {
+    s.scene
+        .sim
+        .substrate.slave_managers.get(holder)
+        .unwrap()
+        .state()
+}
+
+/// Hits on `target` from `attacker` through the receiver until it dies
+/// (`MaxDamage` caps each one).
+fn kill(s: &mut SlaveScene, target: u64, attacker: Option<u64>) {
+    let warhead = s.scene.sim.interner.intern("KILLWH");
+    let house = attacker
+        .and_then(|id| s.scene.sim.substrate.entities.get(id))
+        .map(|entity| entity.owner());
+    for _ in 0..10 {
+        if !s
+            .scene
+            .sim
+            .substrate
+            .entities
+            .get(target)
+            .is_some_and(|entity| entity.health.current() > 0)
+        {
+            return;
+        }
+        let hit = EntityDamageEvent::direct_receiver(
+            target,
+            100_000,
+            0,
+            attacker.unwrap_or(RAD_NO_ATTACKER),
+            house,
+            warhead,
+            ReceiverCallFlags {
+                ignore_defenses: false,
+                arg6: false,
+            },
+        );
+        s.scene.sim.commit_noncombat_aoe_hits(
+            &s.scene.rules,
+            Some(registry()),
+            &[hit],
+            &mut crate::sim::world::FrameEffects::default(),
+        );
+    }
+    panic!("{target} survived ten hits");
+}
+
+/// The death arm frees the refinery's slaves (`0x006B0AE0`): the two outside
+/// pass to the killer's house, reset to Guard and cheer, and `SlavesFreeSound`
+/// plays at the first; the one reloading inside dies with the refinery. Once
+/// the cheer has played, an order the new owner gave meanwhile commences.
+#[test]
+fn a_destroyed_refinery_frees_its_slaves_to_the_killer() {
+    let mut s = row_scene(&serde_json::json!({
+        "name": "free",
+        "nodes": [
+            {"state": 3, "cell": [17, 12], "mission": "harvest"},
+            {"state": 1, "cell": [16, 14]},
+            {"state": 5, "cell": [13, 13], "limbo": true, "timer": [-5, 25]},
+        ],
+        "ore": [[17, 12, 0, 0, 5]],
+    }));
+    s.scene.rules.general.slaves_free_sound = Some("SlavesFreed".to_string());
+    // The killer's house has only a tank when it receives the slaves. Keep
+    // that house in play through their cheer and the queued Move.
+    s.scene.sim.session.game_options_mut_for_test().short_game = false;
+    let russians = s.scene.sim.interner.intern("Russians");
+    s.scene
+        .sim
+        .houses
+        .register(crate::sim::house_state::HouseState::new(
+            russians, 1, None, true, 0, 10,
+        ));
+    let killer = s
+        .scene
+        .sim
+        .spawn_object("MTNK", "Russians", 10, 20, 0, &s.scene.rules)
+        .expect("killer");
+    s.scene.sim.sound_events.clear_for_test();
+    let ordered = s.slaves[&1];
+    let move_order = Command::Move {
+        entity_id: ordered,
+        target_rx: 18,
+        target_ry: 17,
+    };
+    assert!(!can_issue_local_command(
+        s.scene.sim.playfield_bounds(),
+        s.scene.sim.playfield_size_height(),
+        &s.scene.sim.substrate.occupancy,
+        &s.scene.sim.substrate.entities,
+        &s.scene.sim.bombs,
+        &s.scene.sim.interner,
+        &s.scene.sim.session,
+        &s.scene.sim.houses,
+        s.scene.sim.map.resolved_terrain.as_ref(),
+        s.scene.sim.map.overlay_grid.as_ref(),
+        &move_order,
+        &s.scene.rules
+    ));
+    let master = s.master;
+    kill(&mut s, master, Some(killer));
+    assert!(can_issue_local_command(
+        s.scene.sim.playfield_bounds(),
+        s.scene.sim.playfield_size_height(),
+        &s.scene.sim.substrate.occupancy,
+        &s.scene.sim.substrate.entities,
+        &s.scene.sim.bombs,
+        &s.scene.sim.interner,
+        &s.scene.sim.session,
+        &s.scene.sim.houses,
+        s.scene.sim.map.resolved_terrain.as_ref(),
+        s.scene.sim.map.overlay_grid.as_ref(),
+        &move_order,
+        &s.scene.rules
+    ));
+
+    let sim = &s.scene.sim;
+    assert!(
+        sim.substrate.slave_managers.get(s.master)
+            .is_none()
+    );
+    for index in [0, 1] {
+        let slave = sim.substrate.entities.get(s.slaves[&index]).unwrap();
+        assert_eq!(slave.owner(), russians, "slave {index} joins the killer");
+        assert_eq!(slave.seldom.slave.owner(), None);
+        assert_eq!(slave.mission.current().known(), Some(MissionType::Guard));
+        assert_eq!(
+            slave.mission_leaf.as_infantry().unwrap().doing(),
+            32,
+            "it cheers"
+        );
+    }
+    let inside = sim.substrate.entities.get(s.slaves[&2]).unwrap();
+    assert!(
+        !inside.lifecycle.object_alive(),
+        "the slave inside dies with it"
+    );
+    // The first freed is the last node's live slave: node 1.
+    let freed = sim.substrate.entities.get(s.slaves[&1]).unwrap();
+    assert!(sim.sound_events.iter().any(|event| matches!(
+        event,
+        SimSoundEvent::VocAt { sound_id, rx, ry, .. }
+            if sound_id.name_in(&s.scene.rules) == "SlavesFreed" && (*rx, *ry) == (freed.position.rx(), freed.position.ry())
+    )));
+
+    // The Cheer cannot be interrupted: a Move order given during it walks the
+    // slave off at once, but its mission waits in the queue
+    // (Ready_To_Commence). The Cheer's end, `InfantryClass::DoType_Sequencer`'s
+    // default arm, forces Ready on a standing slave or Walk on a moving one;
+    // the queued Move then commences.
+    let tick = s.scene.sim.session.tick();
+    queue_command(
+        &s.scene.sim.session,
+        &mut s.scene.sim.pending_commands,
+        &s.scene.sim.local_commands,
+        &s.scene.sim.dispatch_reserved_slots,
+        &mut s.scene.sim.frame_command_admissions,
+        s.scene.sim.replaying_recorded_commands,
+        CommandEnvelope::new(russians, tick + 1, move_order),
+    );
+    let doing = |s: &SlaveScene, id: u64| {
+        s.scene
+            .sim
+            .substrate
+            .entities
+            .get(id)
+            .unwrap()
+            .mission_leaf
+            .as_infantry()
+            .unwrap()
+            .doing()
+    };
+    let mission = |s: &SlaveScene, id: u64| {
+        s.scene
+            .sim
+            .substrate
+            .entities
+            .get(id)
+            .unwrap()
+            .mission
+            .current()
+            .known()
+    };
+    let mut cheered = 0;
+    while doing(&s, s.slaves[&0]) == 32 {
+        assert!(cheered < 60, "the cheer ends");
+        assert_eq!(
+            mission(&s, ordered),
+            Some(MissionType::Guard),
+            "the Move waits for the cheer"
+        );
+        frame(&mut s);
+        cheered += 1;
+    }
+    assert!(cheered >= 20, "the cheer plays its 8 frames: {cheered}");
+    assert_eq!(
+        doing(&s, s.slaves[&0]),
+        0,
+        "a standing slave returns to Ready"
+    );
+    // Native520D38/520D71..79 forces Walk3 after a moving Cheer completes;
+    // original jumpjet_infantry_actions row522 pins that common default arm.
+    // This cycle exercises the production SLAV consumer, not native FreeSlaves.
+    assert_eq!(doing(&s, ordered), 3, "a moving slave resumes Walk");
+    for _ in 0..3 {
+        frame(&mut s);
+    }
+    assert_eq!(
+        mission(&s, ordered),
+        Some(MissionType::Move),
+        "the queued Move commences"
+    );
+}
+
+/// Deploying a Slave Miner (`UnitClass::Deploy`, `deploy_mcv`) and undeploying
+/// its refinery (`undeploy_building` to its conversion in
+/// `visit_building_down`) each hand the manager over (SetOwner `0x006AF580`):
+/// the slaves keep their nodes and follow it, and the manager the new
+/// object's constructor built frees its own fresh slaves (UnInit in limbo).
+/// Each constructor draws its TechnoClass word and one per slave it builds.
+#[test]
+fn deploy_and_undeploy_hand_the_slave_manager_over() {
+    use crate::rules::ini_parser::IniFile;
+    use crate::rules::ruleset::RuleSet;
+    use crate::sim::rng::SimRng;
+    use crate::sim::world::Simulation;
+    let rules = RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str(
+            "[InfantryTypes]\n1=SLAV\n[VehicleTypes]\n1=SMIN\n[BuildingTypes]\n1=YAREFN\n\
+         [SLAV]\nStrength=125\nSpeed=3\nSlaved=yes\nStorage=4\nHarvestRate=150\n\
+         [SMIN]\nStrength=2000\nSpeed=3\nEnslaves=SLAV\nSlavesNumber=5\nDeploysInto=YAREFN\n\
+         ResourceGatherer=yes\nResourceDestination=yes\n\
+         [YAREFN]\nStrength=2000\nEnslaves=SLAV\nSlavesNumber=5\nUndeploysInto=SMIN\n\
+         DeployFacing=0\n[Clear]\nBuildable=yes\n",
+        ),
+        &IniFile::from_str("[YAREFN]\nFoundation=3x3\n"),
+    )
+    .expect("slave miner rules");
+    // A Buildup SHP, without which the refinery cannot undeploy
+    // (`Sell_Back @ 0x00447110`).
+    let mut rules = rules;
+    rules.set_buildup_control_for_test("YAREFN", [0, 17, 3]);
+    let seed = 0x51A7_E001;
+    let mut sim = Simulation::with_seed(seed);
+    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+    let mut expected = SimRng::new(seed);
+    let constructed = |sim: &Simulation, expected: &mut SimRng| {
+        for _ in 0..6 {
+            let _ = expected.next_u32();
+        }
+        assert_eq!(sim.scenario_rng.logical_state(), expected.logical_state());
+    };
+    let pool = |sim: &Simulation, master: u64| -> Vec<u64> {
+        sim.substrate.slave_managers.get(master)
+            .unwrap()
+            .slaves()
+            .collect()
+    };
+    let alive = |sim: &Simulation, id: u64| {
+        sim.substrate
+            .entities
+            .get(id)
+            .unwrap()
+            .lifecycle
+            .object_alive()
+    };
+    let smin = sim
+        .spawn_object_at_height("SMIN", "YuriCountry", 10, 10, 0, 0, &rules)
+        .expect("spawn SMIN");
+    constructed(&sim, &mut expected);
+    let slaves = pool(&sim, smin);
+    assert_eq!(slaves, vec![2, 3, 4, 5, 6]);
+
+    assert!(
+        sim.deploy_mcv(
+            smin,
+            &rules,
+            None,
+            &mut crate::sim::world::FrameEffects::default()
+        ),
+        "deploy to YAREFN"
+    );
+    let yarefn = sim
+        .substrate
+        .entities
+        .values()
+        .find(|entity| sim.interner.resolve(entity.type_ref()) == "YAREFN")
+        .expect("deployed YAREFN")
+        .stable_id();
+    constructed(&sim, &mut expected);
+    assert_eq!(pool(&sim, yarefn), slaves);
+    // 0x006B0D10: the idle manager moves to 4 on the way.
+    let state = sim
+        .substrate.slave_managers.get(yarefn)
+        .unwrap()
+        .state();
+    assert_eq!(state, ManagerState::Deployed);
+    assert!(
+        sim.substrate.slave_managers.get(smin)
+            .is_none()
+    );
+    assert!(
+        (8..=12).all(|fresh| !alive(&sim, fresh)),
+        "the refinery's fresh slaves freed"
+    );
+    for &slave in &slaves {
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(slave)
+                .unwrap()
+                .seldom
+                .slave
+                .owner(),
+            Some(yarefn)
+        );
+    }
+
+    // Built up (`building_up` done), as `undeploy_building` requires, and
+    // elite: the unit takes the refinery's VeterancyClass (`0x0044A058`).
+    let (refinery, stage) = sim.substrate.entities.get_mut_with_stage(yarefn).unwrap();
+    refinery.finish_building_construction_for_test(stage);
+    refinery.veterancy.set_elite();
+    assert!(
+        sim.undeploy_building(
+            yarefn,
+            false,
+            &rules,
+            Some(registry()),
+            &mut crate::sim::world::FrameEffects::default()
+        ),
+        "undeploy to SMIN"
+    );
+    sim.substrate
+        .entities
+        .get_mut(yarefn)
+        .unwrap()
+        .finish_pack_up_for_test();
+    sim.visit_building_down(
+        yarefn,
+        &rules,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    );
+    assert!(
+        std::mem::take(&mut sim.mission_spawned_entities),
+        "converted"
+    );
+    constructed(&sim, &mut expected);
+    let back = 13;
+    assert_eq!(
+        sim.interner
+            .resolve(sim.substrate.entities.get(back).unwrap().type_ref()),
+        "SMIN"
+    );
+    let unit = sim.substrate.entities.get(back).unwrap();
+    let elite = sim.substrate.entities.get(yarefn).unwrap().veterancy.raw();
+    assert_eq!((unit.veterancy.raw(), unit.veterancy.rank()), (elite, 200));
+    // The rank cache (`+0x13C`) is not copied: the constructor's -1.
+    assert_eq!(unit.veterancy.rank_cache(), -1);
+    assert_eq!(pool(&sim, back), slaves);
+    assert!(
+        (14..=18).all(|fresh| !alive(&sim, fresh)),
+        "the Slave Miner's fresh slaves freed"
+    );
+    for slave in slaves {
+        assert_eq!(
+            sim.substrate
+                .entities
+                .get(slave)
+                .unwrap()
+                .seldom
+                .slave
+                .owner(),
+            Some(back)
+        );
+    }
+}
+
+/// Retail `rulesmd.ini` and `artmd.ini` through the production reader
+/// (skipped without them): what the relocation reads. `SlaveMinerShortScan`,
+/// `SlaveMinerLongScan` and `SlaveMinerScanCorrection` (ReadRange leptons,
+/// retail 8, 48 and 3 cells); YAREFN packs up into SMIN, plays
+/// `SlaveMinerUndeploy` as it starts, and is 2x2 (no FindDeployCell step).
+#[test]
+fn retail_rules_feed_the_slave_refinery_relocation() {
+    let Some(rules) = crate::rules::retail_ini_fixture::retail_unlayered_rules_with_art() else {
+        return;
+    };
+    let general = &rules.general;
+    assert_eq!(
+        (
+            general.slave_miner_short_scan,
+            general.slave_miner_long_scan,
+            general.slave_miner_scan_correction
+        ),
+        (8 * 256, 48 * 256, 3 * 256)
+    );
+    let refinery = rules.object("YAREFN").expect("YAREFN");
+    assert_eq!(refinery.undeploys_into.as_deref(), Some("SMIN"));
+    assert_eq!(refinery.deploy_sound.as_deref(), Some("SlaveMinerUndeploy"));
+    assert_eq!(refinery.foundation.dimensions(), (2, 2));
+    let miner = rules.object("SMIN").expect("SMIN");
+    assert_eq!(miner.deploys_into.as_deref(), Some("YAREFN"));
+}
+
+/// `BuildingClass::Mission_Selling`'s conversion constructs the unit, lists the
+/// building's attackers (`0x00449F23..0x00449FDC`), and Limbos the building,
+/// whose Detach_All clears their targets (an attacker with more than 10
+/// frames left on its passive scan re-arms it with a Scenario draw); after
+/// the unit's Unlimbo the listed attackers target it
+/// (`0x0044A146..0x0044A167`), so an attacker keeps shooting at the Slave
+/// Miner. Draws: the Slave Miner's constructor words, then the re-arm.
+#[test]
+fn an_attacker_of_a_packing_refinery_takes_the_slave_miner() {
+    use crate::rules::ini_parser::IniFile;
+    use crate::rules::ruleset::RuleSet;
+    use crate::sim::combat::TargetKind;
+    use crate::sim::rng::SimRng;
+    use crate::sim::world::Simulation;
+    let rules = RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str(
+            "[InfantryTypes]\n1=SLAV\n[VehicleTypes]\n1=SMIN\n2=TANK\n[BuildingTypes]\n1=YAREFN\n\
+         [SLAV]\nStrength=125\nSpeed=3\nSlaved=yes\nStorage=4\n\
+         [SMIN]\nStrength=2000\nSpeed=3\nEnslaves=SLAV\nSlavesNumber=1\nDeploysInto=YAREFN\n\
+         [TANK]\nStrength=300\nSpeed=5\n\
+         [YAREFN]\nStrength=2000\nEnslaves=SLAV\nSlavesNumber=1\nUndeploysInto=SMIN\n",
+        ),
+        &IniFile::from_str("[YAREFN]\nFoundation=2x2\n"),
+    )
+    .expect("rules");
+    let mut rules = rules;
+    rules.set_buildup_control_for_test("YAREFN", [0, 17, 3]);
+    let seed = 0x0A77_AC4E;
+    let mut sim = Simulation::with_seed(seed);
+    let refinery = sim
+        .spawn_object_at_height("YAREFN", "YuriCountry", 10, 10, 0, 0, &rules)
+        .expect("YAREFN");
+    let tank = sim
+        .spawn_object_at_height("TANK", "Americans", 16, 10, 0, 0, &rules)
+        .expect("TANK");
+    let frame = sim.session.binary_frame();
+    let attacker = sim.substrate.entities.get_mut(tank).unwrap();
+    attacker
+        .attack_target
+        .set_for_test(Some(TargetKind::Entity(refinery)));
+    let scan = sim
+        .substrate
+        .entities
+        .passive_scan_mut_for_test(tank)
+        .unwrap();
+    scan.timer_mut_for_test().arm(frame, 100);
+    let scan_timer = scan.timer();
+    sim.substrate
+        .entities
+        .finish_building_construction_for_test(refinery);
+    let mut expected = SimRng::new(seed);
+    while expected.logical_state() != sim.scenario_rng.logical_state() {
+        let _ = expected.next_u32();
+    }
+
+    assert!(sim.undeploy_building(
+        refinery,
+        false,
+        &rules,
+        Some(registry()),
+        &mut crate::sim::world::FrameEffects::default()
+    ));
+    sim.substrate
+        .entities
+        .get_mut(refinery)
+        .unwrap()
+        .finish_pack_up_for_test();
+    sim.visit_building_down(
+        refinery,
+        &rules,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    );
+    assert!(
+        std::mem::take(&mut sim.mission_spawned_entities),
+        "converted"
+    );
+    let miner = sim
+        .substrate
+        .entities
+        .values()
+        .find(|entity| {
+            entity.lifecycle.object_alive() && sim.interner.resolve(entity.type_ref()) == "SMIN"
+        })
+        .expect("the Slave Miner")
+        .stable_id();
+    let attacker = sim.substrate.entities.get(tank).unwrap();
+    assert_eq!(
+        attacker.attack_target.target(),
+        Some(TargetKind::Entity(miner))
+    );
+    // The Slave Miner's TechnoClass word and its one slave's, then the
+    // passive-scan re-arm at the building's Limbo.
+    for _ in 0..2 {
+        let _ = expected.next_u32();
+    }
+    let delay = expected.next_range_u32_inclusive(4, 8);
+    let mut rearmed = scan_timer;
+    rearmed.arm(frame, delay);
+    assert_eq!(
+        sim.substrate.entities.passive_scan(tank).unwrap().timer(),
+        rearmed
+    );
+    assert_eq!(sim.scenario_rng.logical_state(), expected.logical_state());
+}
+
+#[test]
+fn a_player_cell_order_relocates_a_refinery_with_its_existing_slave_manager() {
+    for ore in [false, true] {
+        let mut s = row_scene(&serde_json::json!({
+            "name": "player_relocate", "human": true, "manager_state": 5,
+            "nodes": [{"state": 3, "cell": [17, 13], "mission": "harvest"}],
+            // Keep the old site productive: native Working's separate auto
+            // relocation can overwrite an archive when the old field is empty.
+            "ore": if ore { serde_json::json!([[17,13,0,0,5],[24,13,0,0,5]]) }
+                else { serde_json::json!([[17,13,0,0,5]]) },
+        }));
+        s.scene.sim.ore_growth_config = OreGrowthConfig::disabled();
+        s.scene.sim.input_delay_ticks = 0;
+        s.scene
+            .rules
+            .set_buildup_control_for_test("YAREFN", [0, 17, 3]);
+        let old = s.master;
+        let slave = s.slaves[&0];
+        let owner = s.scene.sim.entities().get(old).unwrap().owner();
+        assert!(takes_rally_point(
+            &s.scene.sim.substrate.entities,
+            &s.scene.sim.interner,
+            &s.scene.sim.session,
+            &s.scene.sim.houses,
+            old,
+            "Americans",
+            &s.scene.rules
+        ));
+        let goal = factory_rally_cell_input(
+            s.scene.sim.playfield_bounds(),
+            s.scene.sim.playfield_size_height(),
+            &s.scene.sim.substrate.raw_cell_occupation,
+            &s.scene.sim.substrate.entities,
+            &s.scene.sim.substrate.voxel_anims,
+            &s.scene.sim.interner,
+            &s.scene.sim.terrain_objects,
+            &s.scene.sim.session,
+            &s.scene.sim.houses,
+            s.scene.sim.map.zone_grid.as_ref(),
+            s.scene.sim.map.resolved_terrain.as_ref(),
+            s.scene.sim.map.overlay_grid.as_ref(),
+            old,
+            (24, 13),
+            &s.scene.rules,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(goal, (24, 13));
+        let execute = s.scene.sim.session.tick() + 1;
+        for command in [
+            Command::SetRally {
+                rx: goal.0,
+                ry: goal.1,
+                producer_ids: vec![old],
+            },
+            Command::SellBuilding { entity_id: old },
+        ] {
+            queue_command(
+                &s.scene.sim.session,
+                &mut s.scene.sim.pending_commands,
+                &s.scene.sim.local_commands,
+                &s.scene.sim.dispatch_reserved_slots,
+                &mut s.scene.sim.frame_command_admissions,
+                s.scene.sim.replaying_recorded_commands,
+                CommandEnvelope::new(owner, execute, command),
+            );
+        }
+        frame(&mut s);
+        let actor = s.scene.sim.entities().get(old).unwrap();
+        assert!(actor.building_down(), "player SELL must start immediately");
+        if !ore {
+            assert_eq!(
+                actor.archive_target(),
+                Some(crate::sim::combat::TargetKind::Cell(goal.0, goal.1))
+            );
+        }
+        let mut converted = None;
+        for _ in 0..800 {
+            frame(&mut s);
+            if let Some(unit) = s.scene.sim.entities().values().find(|entity| {
+                entity.is_object_alive()
+                    && s
+                        .scene
+                        .sim
+                        .substrate
+                        .slave_managers
+                        .get(entity.stable_id())
+                        .is_some()
+                    && entity.category() == crate::map::entities::EntityCategory::Unit
+            }) {
+                converted = Some(unit.stable_id());
+                break;
+            }
+        }
+        let converted = converted.expect("SELL must convert through the production frame");
+        let sim = &s.scene.sim;
+        assert!(
+            sim.entities()
+                .get(old)
+                .is_none_or(|entity| !entity.is_object_alive())
+        );
+        let unit = sim.entities().get(converted).unwrap();
+        let destination = unit
+            .navigation
+            .nav_com()
+            .expect("converted unit keeps the archived goal");
+        assert_eq!(unit.mission.effective().known(), Some(MissionType::Move));
+        if !ore {
+            assert_eq!(destination, NavTargetRef::cell(goal.0, goal.1));
+        } else {
+            assert_ne!(
+                destination,
+                NavTargetRef::cell(goal.0, goal.1),
+                "FindDeployCell avoids the ore overlay for the new foundation"
+            );
+            assert!(
+                matches!(
+                    s.scene
+                        .sim
+                        .substrate
+                        .slave_managers
+                        .get(unit.stable_id())
+                        .unwrap()
+                        .state(),
+                    ManagerState::PackingUp | ManagerState::Scanning
+                ),
+                "the converted Unit may already run the native PackingUp -> Scanning visit"
+            );
+        }
+        assert_eq!(
+            s.scene
+                .sim
+                .substrate
+                .slave_managers
+                .get(unit.stable_id())
+                .unwrap()
+                .slaves()
+                .collect::<Vec<_>>(),
+            [slave]
+        );
+        assert_eq!(
+            sim.entities().get(slave).unwrap().seldom.slave.owner(),
+            Some(converted)
+        );
+    }
+}
+
+/// FootClass::Mission_AreaGuard starts an idle Slave Miner's hunt
+/// (`0x004D6D69..0x004D6D73`, StartHunt `0x006B0CC0`) on every visit the
+/// Unit kick (`0x00744100`) does not take, so a fresh Area Guard (the G key,
+/// or an AI team's script 11) sends the miner out at once. The kick alone
+/// waits `SlaveMinerKickFrameDelay` (150) after the mission began and, for a
+/// human, needs ore within `SlaveMinerShortScan` (8 cells); this ore is 10
+/// cells away, inside `SlaveMinerLongScan`.
+#[test]
+fn area_guard_starts_an_idle_slave_miners_hunt_at_once() {
+    for human in [true, false] {
+        let mut s = row_scene(&serde_json::json!({
+            "name": "area_guard_hunt",
+            "owner": "unit",
+            "owner_mission": "area_guard",
+            "human": human,
+            "manager_state": 0,
+            "manager_frame_ago": 0,
+            "ore": [[25, 15, 0, 0, 5], [25, 16, 0, 0, 5]],
+        }));
+        assert_eq!(manager_state_of(&s, s.master), ManagerState::Ready);
+        let mut states = vec![ManagerState::Ready];
+        for _ in 0..30 {
+            frame(&mut s);
+            let state = manager_state_of(&s, s.master);
+            if states.last() != Some(&state) {
+                states.push(state);
+            }
+        }
+        // StartHunt (state 1), then state 1 finds the field and drives.
+        assert_eq!(
+            states,
+            [
+                ManagerState::Ready,
+                ManagerState::Scanning,
+                ManagerState::Travelling
+            ],
+            "human {human}"
+        );
+        let miner = s.scene.sim.substrate.entities.get(s.master).unwrap();
+        assert!(miner.navigation.nav_com().is_some(), "human {human}");
+    }
+}
+
+/// Phobos P124 (`TemporalClass_Release_SlaveTargetFix`, `0x0071ADE4`):
+/// gamemd can crash when a Temporal weapon goes for a `Slaved=yes`
+/// infantryman, through a chain release whose link has no target left.
+/// VERA's ClearLinkedList skips that link's target and walks on. A Chrono
+/// Legionnaire warps a working slave out; in one game it erases it, in the
+/// other its master is destroyed mid-warp by the Legionnaire's own house, so
+/// the slave being warped passes to that house and is let go. Both play on
+/// without a dangling link or a half-warped slave. This shows the game;
+/// neither game reaches the target-less link itself, which
+/// `temporal::tests::a_chain_release_walks_past_links_whose_target_is_gone`
+/// drives.
+#[test]
+fn a_temporal_attack_on_a_slave_erases_it_or_lets_it_go_when_freed() {
+    for free_mid_warp in [false, true] {
+        let mut s = row_scene_edited(
+            &serde_json::json!({
+                "name": "temporal",
+                "manager_state": 0,
+                "nodes": [
+                    {"state": 0, "cell": [13, 13], "limbo": true},
+                    {"state": 0, "cell": [13, 13], "limbo": true},
+                ],
+                "ore": [
+                    [17, 13, 0, 0, 5], [18, 13, 0, 0, 5], [17, 14, 0, 0, 5],
+                    [18, 14, 0, 0, 5], [17, 12, 0, 0, 5], [18, 12, 0, 0, 5],
+                ],
+            }),
+            |text, _| {
+                *text = text.replacen(
+                    "[InfantryTypes]\n0=SLAV\n",
+                    "[InfantryTypes]\n0=SLAV\n1=CLEG\n",
+                    1,
+                );
+                *text = text.replacen(
+                    "[Warheads]\n0=KILLWH\n",
+                    "[Warheads]\n0=KILLWH\n1=ChronoBeam\n",
+                    1,
+                );
+                text.push_str(
+                    "[CLEG]\nStrength=125\nSpeed=4\nSight=6\n\
+                     Locomotor={4A582744-9839-11D1-B709-00A024DDAFD1}\nPrimary=NeutronRifle\n\
+                     [NeutronRifle]\nDamage=40\nROF=120\nRange=5\n\
+                     Projectile=InvisibleMedium\nWarhead=ChronoBeam\n\
+                     [InvisibleMedium]\nInviso=yes\n\
+                     [ChronoBeam]\nTemporal=yes\n\
+                     Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,0%\n",
+                );
+            },
+        );
+        s.scene.sim.ore_growth_config = OreGrowthConfig::disabled();
+        s.scene.sim.session.game_options_mut_for_test().short_game = false;
+        let russians = s.scene.sim.interner.intern("Russians");
+        s.scene
+            .sim
+            .houses
+            .register(crate::sim::house_state::HouseState::new(
+                russians, 1, None, true, 0, 10,
+            ));
+        for _ in 0..21 {
+            frame(&mut s);
+        }
+        assert_eq!(node_states(&s), vec![SlaveState::Scanning; 2]);
+        let slave = s.slaves[&0];
+        let at = {
+            let entity = s.scene.sim.substrate.entities.get(slave).unwrap();
+            assert!(!entity.lifecycle.in_limbo(), "the slave is out working");
+            (entity.position.rx(), entity.position.ry())
+        };
+        let cleg = (2..6)
+            .find_map(|dy| {
+                s.scene
+                    .sim
+                    .spawn_object("CLEG", "Russians", at.0, at.1 + dy, 0, &s.scene.rules)
+            })
+            .expect("a Legionnaire near the slave");
+        let rules = s.scene.rules.clone();
+        assert!(s.scene.sim.apply_command(
+            "Russians",
+            &Command::Attack {
+                attacker_id: cleg,
+                target_id: slave,
+            },
+            Some(&rules),
+        ));
+        let warped = |s: &SlaveScene| {
+            s.scene
+                .sim
+                .substrate
+                .entities
+                .get(slave)
+                .is_some_and(|entity| entity.temporal.chain_head() == Some(cleg))
+        };
+        let mut warping = false;
+        for _ in 0..120 {
+            frame(&mut s);
+            if warped(&s) {
+                warping = true;
+                break;
+            }
+        }
+        assert!(warping, "the Legionnaire warps the slave");
+        if free_mid_warp {
+            let killer = s
+                .scene
+                .sim
+                .spawn_object("MTNK", "Russians", 10, 20, 0, &rules)
+                .expect("killer");
+            let master = s.master;
+            kill(&mut s, master, Some(killer));
+            let entity = s.scene.sim.substrate.entities.get(slave).unwrap();
+            assert_eq!(entity.owner(), russians, "the slave joins the killer");
+            assert_eq!(entity.seldom.slave.owner(), None);
+        }
+        for _ in 0..600 {
+            frame(&mut s);
+        }
+        let sim = &s.scene.sim;
+        let target = sim.substrate.entities.get(slave);
+        let erased = target.is_none_or(|entity| !entity.lifecycle.object_alive());
+        if free_mid_warp {
+            // Now the Legionnaire's own house's, the slave is let go, not
+            // erased, and holds no warp.
+            let entity = target.expect("the freed slave");
+            assert!(!erased, "the freed slave lives");
+            assert_eq!(entity.temporal.chain_head(), None);
+            assert!(!entity.is_warped_out());
+        } else {
+            assert!(erased, "the warp erases the slave");
+            // The manager no longer counts it as one of its slaves.
+            assert!(
+                !sim.substrate.slave_managers.get(s.master)
+                    .unwrap()
+                    .slaves()
+                    .any(|id| id == slave)
+            );
+        }
+        let attacker = sim.substrate.entities.get(cleg).unwrap();
+        assert!(attacker.lifecycle.object_alive());
+        assert!(
+            attacker.temporal.references().next().is_none(),
+            "free_mid_warp={free_mid_warp}: no link outlives the warp"
+        );
+    }
+}

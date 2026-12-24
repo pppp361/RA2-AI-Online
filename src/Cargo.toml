@@ -1,0 +1,180 @@
+[package]
+name = "vera20k-core"
+version = "1.0.0"
+edition = "2024"
+license.workspace = true
+description = "VERA20k's GPU-free engine facade and standalone binaries, re-exporting its layered crates"
+publish = false
+# This manifest sits in `src/` so rustc names every binary source `src/bin/...`.
+# Targets are listed explicitly; library tests live in the layered crates
+# (`vera20k-sim-base`, `vera20k-skirmish-launch`, `vera20k-sim`, `vera20k-net`,
+# `vera20k-headless`, `vera20k-play-cli`).
+autobins = false
+autotests = false
+autoexamples = false
+autobenches = false
+
+[lib]
+path = "core_lib.rs"
+
+[[bin]]
+name = "parity-digest"
+path = "bin/parity-digest.rs"
+
+# Release-build simulation tick benchmark at scale (see its module doc).
+[[bin]]
+name = "sim-bench"
+path = "bin/sim-bench.rs"
+
+# Headless skirmish control over JSON Lines (play_cli/README.md).
+[[bin]]
+name = "vera20k-play"
+path = "bin/vera20k-play.rs"
+
+# The saved-game layout id the browser build compiles in (tools/wasm/build.py).
+[[bin]]
+name = "snapshot-layout"
+path = "bin/snapshot-layout.rs"
+
+# External two-client LAN fault proof; absent from normal game builds.
+[[bin]]
+name = "lan-fault-proxy"
+path = "bin/lan-fault-proxy.rs"
+required-features = ["test-support"]
+
+[features]
+# Forwarded by the client only for an explicitly requested browser build.
+wasm = [
+    "vera20k-util/wasm",
+    "vera20k-assets/wasm",
+    "vera20k-rules/wasm",
+    "vera20k-map/wasm",
+    "vera20k-sim-base/wasm",
+    "vera20k-skirmish-launch/wasm",
+    "vera20k-sim/wasm",
+    "vera20k-sim-commander/wasm",
+    "vera20k-sim-ext/wasm",
+    "vera20k-net/wasm",
+    "vera20k-headless/wasm",
+    "vera20k-play-cli/wasm",
+]
+wasm-threads = [
+    "wasm",
+    "vera20k-util/wasm-threads",
+    "vera20k-sim-base/wasm-threads",
+    "vera20k-sim/wasm-threads",
+    "vera20k-sim-commander/wasm-threads",
+    "vera20k-sim-ext/wasm-threads",
+    "vera20k-headless/wasm-threads",
+]
+# The client's Ctrl+Shift dev chord reaches simulation and utility hooks.
+dev-overlays = ["vera20k-sim/dev-overlays", "vera20k-headless/dev-overlays"]
+# Read-only snapshots and opt-in frame timing for the browser dashboard.
+telemetry = [
+    "vera20k-util/telemetry",
+    "vera20k-sim-base/telemetry",
+    "vera20k-sim/telemetry",
+    "vera20k-sim-commander/telemetry",
+    "vera20k-sim-ext/telemetry",
+    "vera20k-headless/telemetry",
+]
+# Per-phase splits of the AI visit, state hash and per-cell arrival, read by sim-bench.
+unit-ai-split = ["telemetry", "vera20k-sim/unit-ai-split", "vera20k-headless/unit-ai-split"]
+# Offline trainer state and diagnostic event hooks, absent from normal builds.
+debug-tools = ["telemetry", "vera20k-sim/debug-tools", "vera20k-headless/debug-tools"]
+# Test fixtures and helpers that client tests share; the client enables it
+# through its dev-dependency.
+test-support = [
+    "vera20k-util/test-support",
+    "vera20k-assets/test-support",
+    "vera20k-rules/test-support",
+    "vera20k-map/test-support",
+    "vera20k-sim-base/test-support",
+    "vera20k-skirmish-launch/test-support",
+    "vera20k-sim/test-support",
+    "vera20k-sim-commander/test-support",
+    "vera20k-sim-ext/test-support",
+    "vera20k-net/test-support",
+    "vera20k-headless/test-support",
+    "vera20k-play-cli/test-support",
+]
+
+[dependencies]
+vera20k-util = { path = "util" }
+vera20k-assets = { path = "assets" }
+vera20k-rules = { path = "rules" }
+vera20k-map = { path = "map" }
+vera20k-sim-base = { path = "sim/base" }
+vera20k-skirmish-launch = { path = "skirmish_launch" }
+vera20k-sim = { path = "sim" }
+vera20k-sim-commander = { path = "sim/vera_commander" }
+vera20k-sim-ext = { path = "sim/ext_modules" }
+vera20k-net = { path = "net" }
+vera20k-headless = { path = "headless_scenario" }
+vera20k-play-cli = { path = "play_cli" }
+# Binaries in `src/bin/` use these directly.
+anyhow = { workspace = true }
+libm = "0.2.16"
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+rayon = "1.11"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Not used by core's own code. `cargo test --workspace` resolves these shared
+# crates with the client's features; listing those features here gives
+# `cargo test -p vera20k-core` (with core's dev-overlays and test-support,
+# which tools.cargo_run adds) the same dependency graph, so both commands build
+# and reuse one core test executable instead of compiling it twice.
+# tools/tests/test_cargo_run.py checks the features still match.
+[dev-dependencies]
+vera20k-util = { path = "util", features = ["test-support"] }
+vera20k-assets = { path = "assets", features = ["test-support"] }
+vera20k-rules = { path = "rules", features = ["test-support"] }
+vera20k-map = { path = "map", features = ["test-support"] }
+vera20k-sim-base = { path = "sim/base", features = ["test-support"] }
+vera20k-skirmish-launch = { path = "skirmish_launch", features = ["test-support"] }
+vera20k-sim = { path = "sim", features = ["dev-overlays", "test-support"] }
+vera20k-sim-commander = { path = "sim/vera_commander", features = ["test-support"] }
+vera20k-sim-ext = { path = "sim/ext_modules", features = ["test-support"] }
+vera20k-net = { path = "net", features = ["test-support"] }
+vera20k-headless = { path = "headless_scenario", features = ["dev-overlays", "test-support"] }
+vera20k-play-cli = { path = "play_cli", features = ["test-support"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+bytemuck = { version = "1", default-features = false, features = ["derive", "extern_crate_alloc", "min_const_generics"] }
+half = { version = "2", default-features = false, features = ["num-traits"] }
+hashbrown = { version = "0.16", default-features = false, features = ["default-hasher", "inline-more"] }
+num-traits = { version = "0.2", features = ["libm"] }
+unicode-ident = "1"
+bitflags = { version = "2", features = ["std"] }
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dev-dependencies]
+chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
+flate2 = "1"
+getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
+hashbrown-0-17 = { package = "hashbrown", version = "0.17", default-features = false, features = ["inline-more", "raw-entry"] }
+miniz_oxide = "0.8"
+simd-adler32 = "0.3"
+smallvec = { version = "1", features = ["const_new"] }
+typenum = { version = "1", features = ["const-generics"] }
+
+[target.'cfg(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"))'.dev-dependencies]
+hashbrown = { version = "0.16", default-features = false, features = ["default"] }
+
+[target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_os = "ios", target_os = "macos"))))'.dev-dependencies]
+bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
+once_cell = "1"
+rustix = { version = "1", features = ["event", "net", "pipe", "process", "shm", "system", "time"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+syn = { version = "3", default-features = false, features = ["extra-traits", "fold", "visit"] }
+
+[lints]
+workspace = true

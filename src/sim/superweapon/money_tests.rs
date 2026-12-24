@@ -1,0 +1,236 @@
+//! Scenarios adapted from the author's ra2-mono paid-superweapon/preflight
+//! tests and contributed under VERA's GPLv3; these use VERA's actual commands.
+
+use crate::rules::ini_parser::IniFile;
+use crate::rules::native_processing::{ProcessedRulesLayers, RulesLayerKind, RulesLayerStack};
+use crate::rules::ruleset::RuleSet;
+use crate::sim::command::Command;
+use crate::sim::house_state::HouseState;
+use crate::sim::intern::InternedId;
+use crate::sim::superweapon;
+use crate::sim::world::intern_rule_type_ids;
+use crate::sim::world::{FrameEffects, SimSoundEvent, Simulation};
+use crate::util::save_codec;
+
+const SOURCE: &str = "[Countries]\n0=Americans\n1=Russians\n\
+    [InfantryTypes]\n[VehicleTypes]\n[AircraftTypes]\n[BuildingTypes]\n\
+    [SuperWeaponTypes]\n0=Reveal\n1=Storm\n2=Dom\n3=Sphere\n4=Warp\n\
+    [Reveal]\nType=PsychicReveal\nRechargeTime=1\nIsPowered=no\nAction=PsychicReveal\n\
+    [Storm]\nType=LightningStorm\nRechargeTime=1\nIsPowered=no\n\
+    [Dom]\nType=PsychicDominator\nRechargeTime=1\nIsPowered=no\n\
+    [Sphere]\nType=ChronoSphere\nRechargeTime=1\nPreClick=yes\nIsPowered=no\n\
+    [Warp]\nType=ChronoWarp\nPostClick=yes\nPreDependent=ChronoSphere\nIsPowered=no\n";
+
+fn rules(extra: &str) -> RuleSet {
+    let mut ini = crate::sim::arena_fixture::clear_ground_ini(SOURCE);
+    ini.merge(&IniFile::from_str(extra));
+    let processed = RulesLayerStack::new(ini)
+        .process_with_fixed_art(&IniFile::empty())
+        .unwrap();
+    bound_rules(&processed)
+}
+
+fn bound_rules(processed: &ProcessedRulesLayers) -> RuleSet {
+    let mut rules = RuleSet::from_processed_rules(processed).unwrap();
+    let eva = crate::rules::sound_ini::EvaRegistry::from_ini(&IniFile::from_str(
+        "[DialogList]\n0=EVA_InsufficientFunds\n1=CustomFunds\n",
+    ));
+    rules.bind_type_eva_references(processed.ini(), &eva);
+    rules
+}
+
+fn world(rules: &RuleSet, credits: i32, human: bool) -> (Simulation, InternedId) {
+    let mut sim = Simulation::with_seed(0x4D4F_4E45);
+    intern_rule_type_ids(&mut sim.interner, rules);
+    sim.resolve_type_handles(rules);
+    sim.session.set_binary_frame_for_test(100);
+    let owner = sim.interner.intern("Americans");
+    sim.houses
+        .register(HouseState::new(owner, 0, None, human, credits, 10));
+    sim.session.set_current_house_for_test(Some(owner));
+    sim.session.game_options_mut_for_test().super_weapons = true;
+    crate::sim::arena_fixture::flat_ground(&mut sim, rules);
+    superweapon::construct_house_supers(
+        &mut sim.interner,
+        &mut sim.native_unique_ids,
+        &mut sim.super_weapons,
+        sim.session.binary_frame(),
+        rules,
+        owner,
+        false,
+    );
+    (sim, owner)
+}
+
+fn ready(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    owner: InternedId,
+    name: &str,
+    once: bool,
+) -> InternedId {
+    let id = sim.interner.get(name).unwrap();
+    assert!(superweapon::trigger_grant_super(
+        &sim.interner,
+        &sim.session,
+        &mut sim.substrate,
+        &sim.houses,
+        &mut sim.super_weapons,
+        rules,
+        owner,
+        id,
+        once
+    ));
+    sim.super_weapons
+        .map_mut_for_test()
+        .get_mut(&owner)
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .set_charged(
+            rules.super_weapon(name).unwrap(),
+            sim.session.binary_frame(),
+        );
+    sim.sound_events.clear_for_test();
+    id
+}
+
+fn fire(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    owner: InternedId,
+    id: InternedId,
+    cell: (u16, u16),
+) -> bool {
+    let owner = sim.interner.resolve(owner).to_owned();
+    (sim.apply_command_with_overlays(
+        crate::sim::command::CommandSender::Player(None),
+        &owner,
+        &Command::LaunchSuperWeapon {
+            sw_type_id: id,
+            target_rx: cell.0,
+            target_ry: cell.1,
+        },
+        rules,
+        None,
+        &mut FrameEffects::default(),
+    ))
+    .is_ok()
+}
+
+#[test]
+fn superweapon_money_ordered_layers_and_saved_rules_keep_the_effective_value() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let mut base = IniFile::from_str(SOURCE);
+    base.merge(&IniFile::from_str(
+        "[Reveal]\nMoney.Amount=-500\nEVA.InsufficientFunds=CustomFunds\n",
+    ));
+    let mut layers = RulesLayerStack::new(base);
+    layers.push(
+        RulesLayerKind::Scenario,
+        IniFile::from_str("[Reveal]\nRechargeTime=2\n"),
+    );
+    let processed = layers.process_with_fixed_art(&IniFile::empty()).unwrap();
+    let bytes = save_codec::serialize(&processed).unwrap();
+    let restored: ProcessedRulesLayers = save_codec::deserialize(&bytes).unwrap();
+    let before = bound_rules(&processed);
+    let after = bound_rules(&restored);
+    assert_eq!(after.super_weapon("Reveal").unwrap().money_amount, -500);
+    assert_eq!(
+        after
+            .super_weapon("Reveal")
+            .unwrap()
+            .insufficient_funds_eva
+            .as_deref(),
+        Some("CustomFunds")
+    );
+    assert_eq!(
+        before.simulation_config_hash(),
+        after.simulation_config_hash()
+    );
+    layers.push(
+        RulesLayerKind::Scenario,
+        IniFile::from_str("[Reveal]\nMoney.Amount=0\nEVA.InsufficientFunds=none\n"),
+    );
+    let cleared = bound_rules(&layers.process_with_fixed_art(&IniFile::empty()).unwrap());
+    assert_eq!(cleared.super_weapon("Reveal").unwrap().money_amount, 0);
+    assert_eq!(
+        cleared
+            .super_weapon("Reveal")
+            .unwrap()
+            .insufficient_funds_eva,
+        None
+    );
+}
+
+#[test]
+fn superweapon_money_insufficient_funds_preserve_charge_wallet_hash_and_effects() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let rules = rules("[Reveal]\nMoney.Amount=-500\n");
+    let (mut sim, owner) = world(&rules, 499, true);
+    let id = ready(&mut sim, &rules, owner, "Reveal", false);
+    let before = sim.state_hash();
+    assert!(!fire(&mut sim, &rules, owner, id, (10, 10)));
+    assert_eq!(sim.state_hash(), before);
+    assert!(sim.super_weapons[&owner][&id].is_ready);
+    assert!(
+        matches!(sim.sound_events.as_slice(), [SimSoundEvent::SuperWeaponInsufficientFunds { owner: actual_owner, sw_type }] if *actual_owner == owner && *sw_type == id)
+    );
+}
+
+#[test]
+fn superweapon_money_positive_grant_preserves_host_wrapping_add_credits() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let rules = rules("[Reveal]\nMoney.Amount=1\n");
+    let (mut sim, owner) = world(&rules, i32::MAX, true);
+    let id = ready(&mut sim, &rules, owner, "Reveal", false);
+    assert!(fire(&mut sim, &rules, owner, id, (10, 10)));
+    assert_eq!(sim.houses[&owner].economy().credits(), i32::MIN);
+}
+
+#[test]
+fn superweapon_money_minimum_signed_cost_cannot_overflow_into_a_reward() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let rules = rules("[Reveal]\nMoney.Amount=-2147483648\n");
+    let (mut sim, owner) = world(&rules, i32::MAX, true);
+    let id = ready(&mut sim, &rules, owner, "Reveal", false);
+    let before = sim.state_hash();
+    assert!(!fire(&mut sim, &rules, owner, id, (10, 10)));
+    assert_eq!(sim.state_hash(), before);
+}
+
+#[test]
+fn superweapon_money_resolved_amount_participates_in_configuration_hash() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let mut rules = rules("");
+    let baseline = rules.simulation_config_hash();
+    rules.super_weapons.get_mut("Reveal").unwrap().money_amount = -500;
+    assert_ne!(rules.simulation_config_hash(), baseline);
+    rules.super_weapons.get_mut("Reveal").unwrap().money_amount = 0;
+    assert_eq!(rules.simulation_config_hash(), baseline);
+}
+
+#[test]
+fn superweapon_money_saved_wallet_and_charge_do_not_repeat_settlement() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    use crate::sim::snapshot::GameSnapshot;
+    let rules = rules("[Reveal]\nMoney.Amount=-500\n");
+    let (mut sim, owner) = world(&rules, 1000, true);
+    let id = ready(&mut sim, &rules, owner, "Reveal", true);
+    assert!(fire(&mut sim, &rules, owner, id, (10, 10)));
+    let bytes = GameSnapshot::save_validated(&sim, 0, rules.simulation_config_hash(), "paid", 0);
+    let saved: GameSnapshot = save_codec::deserialize(&bytes).unwrap();
+    let mut restored = saved.sim;
+    // Headless synthetic fixture: restore the same map/rules resources through
+    // their normal owners before rebuilding the skipped simulation indexes.
+    crate::sim::arena_fixture::flat_ground(&mut restored, &rules);
+    restored.resolve_type_handles(&rules);
+    restored.restore_after_snapshot_load().unwrap();
+    assert_eq!(restored.houses[&owner].economy().credits(), 500);
+    assert_eq!(restored.houses[&owner].economy().spent_credits(), 500);
+    assert!(!fire(&mut restored, &rules, owner, id, (10, 10)));
+    assert_eq!(restored.houses[&owner].economy().credits(), 500);
+}
+
+#[path = "money_two_stage_tests.rs"]
+mod two_stage_tests;

@@ -1,0 +1,1873 @@
+//! LAN BB app boundary: original lobby owner005DC350, proc005DDBD0,
+//! join validation005DF410 and receive005E00B0. Transport supplies discovery
+//! and replies here; only MatchSession owns admitted participants/setup.
+
+use crate::app::PlatformState;
+use crate::app::frontend::frontend_owners::MainMenuOwner;
+use crate::app::frontend::online_owners::{MultiplayerSetupOwner, OnlineRoomPrefsOwner};
+use crate::app::frontend::shell_art::ShellArt;
+use crate::app::frontend::shell_chrome::ShellChromeOwner;
+use crate::app::frontend::shell_layout::{self, ShellLayout};
+use crate::app::frontend::skirmish_session::MultiplayerShellRuntime;
+use crate::app::lan_service::LanService;
+use crate::net::live_commands::LiveCommandSession;
+use crate::app::match_runtime::session::{
+    LanRoomRejoin, MatchSession, NetworkReturnContext, SessionMode,
+};
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::mods::Mods;
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::shell_route::ShellRoute;
+use crate::app::shell_wol::WolVisit;
+use crate::app::strings::Strings;
+use crate::app::ui_sound::{UiSound, UiSounds, play_ui_sounds};
+use crate::audio::sfx::SfxPlayer;
+use crate::net::lan_messages::setup;
+use crate::render::gpu::GpuContext;
+use crate::ui::game_screen::GameScreen;
+use crate::ui::lan_shell::*;
+use crate::ui::room_limits::RoomLimits;
+use crate::ui::shell::controller::DialogController;
+use crate::ui::shell::descriptor::DialogResourceId;
+use crate::ui::shell::page;
+use crate::ui::skirmish_shell::SkirmishShellState;
+use crate::util::time::{Duration, Instant};
+use vera20k_gui::shell::list::{ListMetrics, ShellListGeometry};
+use vera20k_gui::{NodeKind, NodeSpec, Prop, Value};
+use winit::keyboard::KeyCode;
+
+/// Narrow mutable targets for appending a lobby, room, or Quick Match chat line.
+pub struct ChatTargets<'a> {
+    pub route: ShellRoute,
+    pub lan: Option<&'a mut Option<LanShellRuntime>>,
+    pub multiplayer_setup: &'a mut MultiplayerSetupOwner,
+    pub wol: &'a mut Option<WolVisit>,
+}
+
+/// Plain-data transition requested by the LAN lobby (`Layer::Pages`) for
+/// `online_driver::lan` (`Layer::Entry`) to apply.
+#[must_use = "a LAN lobby step runs only when online_driver::lan applies it"]
+pub enum LanLobbyStep {
+    Back,
+    Create { observe: bool },
+    JoinAccepted(LanJoinAcceptance),
+}
+
+pub const MODAL: DialogResourceId = DialogResourceId(0xCE);
+pub const OK: u16 = 1;
+pub const CANCEL: u16 = 2;
+/// VERA's Create Game box's Max players and Allow spectators (its own
+/// controls, no resource's).
+pub const ROOM_PLAYERS: u16 = 0x7F20;
+pub const ROOM_SPECTATORS: u16 = 0x7F21;
+/// The Max players caption beside it.
+pub const ROOM_PLAYERS_CAPTION: u16 = 0x7F22;
+// Native CDTimerClass uses timeGetTime()/16, including the 600-bucket join
+// timer AC0230/AC0238 armed by005DF410. It is independent of simulation ticks.
+const JOIN_TIMEOUT: Duration = Duration::from_millis(600 * 16);
+const RESERVED_LABELS: [&str; 7] = [
+    "GUI:Open",
+    "GUI:Closed",
+    "GUI:AIEasy",
+    "GUI:AINormal",
+    "GUI:AIHard",
+    "GUI:Waiting",
+    "GUI:OpenObserver",
+];
+// 5EE100's table at 0x831704, in its order: the roster sentinels. 5DF410
+// calls it at 0x5DF6B4, after the seven labels above, and refuses a join name
+// equal to one of them (strcmp, exact case).
+const RESERVED_LITERALS: [&str; 7] = [
+    setup::OPEN,
+    setup::CLOSED,
+    setup::WAITING,
+    setup::EASY_AI,
+    setup::MEDIUM_AI,
+    setup::HARD_AI,
+    setup::OPEN_OBSERVER,
+];
+
+/// Why a returning guest's wait for its host's room ended without a join.
+#[derive(Debug, PartialEq, Eq)]
+enum RejoinEnd {
+    /// The room was not listed open within the wait.
+    HostDidNotReturn(String),
+    /// The room is back, but Join's name checks refuse the name: their key.
+    NameRefused(&'static str),
+}
+
+pub use crate::app::match_protocol::lan::{LanServiceEvent, LanServiceRequest};
+
+pub use crate::app::services_protocol::LanJoinAcceptance;
+
+#[derive(Debug, Clone)]
+struct PendingJoin {
+    game_id: u64,
+    observe: bool,
+    expires: Instant,
+    canceling: bool,
+}
+
+pub struct LanShellRuntime {
+    lobby: LanLobbyState,
+    /// The single-OK box's label, a CSF or `VERA:` one ([`crate::i18n::label`]).
+    modal: Option<&'static str>,
+    /// VERA: the box's text when it says more than its label: why the host
+    /// refused a join whose rules differ ([`agreement::rules_differ_text`]).
+    ///
+    /// [`agreement::rules_differ_text`]: crate::app::shell_network_setup::agreement::rules_differ_text
+    modal_body: Option<String>,
+    /// VERA's Create Game box is up; its widgets hold the room's limits.
+    creating: bool,
+    pending_join: Option<PendingJoin>,
+    requests: Vec<LanServiceRequest>,
+}
+
+impl LanShellRuntime {
+    pub fn lobby(&self) -> &LanLobbyState {
+        &self.lobby
+    }
+
+    pub fn modal(&self) -> Option<&'static str> {
+        self.modal
+    }
+
+    pub fn modal_body(&self) -> Option<&str> {
+        self.modal_body.as_deref()
+    }
+
+    pub fn creating(&self) -> bool {
+        self.creating
+    }
+    fn new(name: &str) -> Self {
+        Self {
+            lobby: LanLobbyState::new(name),
+            modal: None,
+            modal_body: None,
+            creating: false,
+            pending_join: None,
+            requests: vec![LanServiceRequest::Refresh],
+        }
+    }
+
+    pub fn take_service_requests(&mut self) -> Vec<LanServiceRequest> {
+        std::mem::take(&mut self.requests)
+    }
+
+    /// Join the returning guest's host room the way Join would, once it is
+    /// listed open, unless Join's name checks refuse the name (`name_error`).
+    /// Returns why the wait ended without a join.
+    fn rejoin_host(
+        &mut self,
+        session: &mut MatchSession,
+        observe: bool,
+        name_error: Option<&'static str>,
+        now: Instant,
+    ) -> Option<RejoinEnd> {
+        let available = self.pending_join.is_none() && !self.creating && self.modal.is_none();
+        let game_id = match session.poll_lan_room_rejoin(now, |id| {
+            available
+                && self
+                    .lobby
+                    .games
+                    .iter()
+                    .any(|game| game.open && game.id == id)
+        })? {
+            LanRoomRejoin::Join(game_id) => game_id,
+            LanRoomRejoin::Expired(host) => return Some(RejoinEnd::HostDidNotReturn(host)),
+        };
+        if let Some(key) = name_error {
+            return Some(RejoinEnd::NameRefused(key));
+        }
+        self.pending_join = Some(PendingJoin {
+            game_id,
+            observe,
+            expires: now + JOIN_TIMEOUT,
+            canceling: false,
+        });
+        self.lobby.selection_enabled = false;
+        self.requests
+            .push(LanServiceRequest::Join { game_id, observe });
+        None
+    }
+
+    pub fn pending_game(&self) -> Option<u64> {
+        self.pending_join.as_ref().map(|request| request.game_id)
+    }
+
+    fn release_request(&mut self) {
+        self.pending_join = None;
+        self.lobby.selection_enabled = true;
+        self.lobby.set_enabled(true);
+        self.requests.push(LanServiceRequest::Refresh);
+    }
+
+    /// The games list's selection for the player named `local`: the Lobby
+    /// sentinel shows only the local row; the service projects a game's.
+    fn select_game(&mut self, local: &str, game_id: Option<u64>, change: LanSelectionChange) {
+        if game_id.is_none() {
+            self.lobby.replace_players(vec![local_lobby_row(local)]);
+        }
+        self.requests
+            .push(LanServiceRequest::SelectGame { game_id, change });
+    }
+}
+
+/// BB for painting and for the pointer alike. `wide` is
+/// [`ShellLayout::wide`].
+pub fn layout(gpu: &GpuContext, wide: bool) -> LanLobbyLayout {
+    shell_layout::on(gpu, |width, height, scale| {
+        wide.then(|| LanLobbyLayout::wide(width, height))
+            .flatten()
+            .unwrap_or_else(|| LanLobbyLayout::new(width, height, scale))
+    })
+}
+
+pub fn create_box_layout(gpu: &GpuContext) -> crate::ui::shell::modal::LanCreateGameLayout {
+    shell_layout::on(gpu, crate::ui::shell::modal::lan_create_game_layout_on)
+}
+
+/// MainMenu52E418 and setup-return5DC624/5DC964 construct a fresh BB.
+/// The retained preference owner supplies the edit; admission stays empty.
+pub fn open_lan_lobby(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    shell_art: &mut ShellArt,
+    chrome: &mut ShellChromeOwner,
+    main_menu: &mut MainMenuOwner,
+    skirmish_shell_state: &mut SkirmishShellState,
+    multiplayer_shell_runtime: &mut MultiplayerShellRuntime,
+    lan: &mut Option<LanShellRuntime>,
+    multiplayer_setup: &mut MultiplayerSetupOwner,
+    wol: &mut Option<WolVisit>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    lan_service: &mut Option<LanService>,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    sim_runtime: &mut SimHost,
+    shell_rules: &mut crate::app::shell_rules::ShellRules,
+    process_assets: &mut ProcessAssets,
+    strings: &Strings,
+    sfx_player: &mut Option<SfxPlayer>,
+    settings: &mut crate::app::persistence::options_profile::RetailOptionsProfile,
+    random: &crate::app::process_random::ProcessRandom,
+) {
+    crate::app::shell_main_menu::clear_typed_codes_for_network_session(
+        main_menu.main_menu_shell_state_mut(),
+        settings,
+    );
+    if !super::shell_main_menu::prepare_multiplayer_settings(
+        main_menu,
+        skirmish_shell_state,
+        multiplayer_shell_runtime,
+        session,
+        sim_runtime,
+        shell_rules,
+        process_assets,
+        random,
+        SessionMode::Lan,
+    ) {
+        return;
+    }
+    if !super::shell_skirmish::ensure_skirmish_shell_chrome(
+        renderer,
+        shell_art,
+        process_assets,
+        settings,
+    ) {
+        return;
+    }
+    session.enter_network(NetworkReturnContext::LanLobby);
+    let local = multiplayer_shell_runtime.local_participant();
+    // The name box shows the name as typed; the lobby row shows it as
+    // every other player sees it.
+    let name = multiplayer_shell_runtime.open_lan_name_box();
+    let mut runtime = LanShellRuntime::new(&name);
+    runtime
+        .lobby
+        .replace_players(vec![local_lobby_row(&local.name)]);
+    *lan = Some(runtime);
+    // Android routes a socket by the process's network when the socket is
+    // made: bind the process to Wi-Fi before the visit opens its sockets,
+    // and watch that network while the lobby is open.
+    #[cfg(target_os = "android")]
+    crate::util::lan_network::acquire();
+    let rules_source = chrome.rules_source();
+    let mut sounds = UiSounds::default();
+    let mut targets = ChatTargets {
+        route: chrome.shell_route(),
+        lan: Some(lan),
+        multiplayer_setup,
+        wol,
+    };
+    open_lan_service(
+        platform,
+        renderer,
+        &mut targets,
+        dialogs,
+        shell_layout,
+        lan_service,
+        session,
+        session_mode,
+        strings,
+        &mut sounds,
+    );
+    play_ui_sounds(
+        crate::app::shell_rules::active_rules(rules_source, shell_rules, sim_runtime.rules()),
+        process_assets.audio_catalog(),
+        sfx_player,
+        sounds,
+    );
+    super::shell_movies_credits::destroy_current_shell_dialog(chrome, main_menu, dialogs);
+    let route = ShellRoute::LanLobby;
+    super::shell_movies_credits::show_shell_page(chrome, dialogs, route, PAGE.dialog);
+    chrome.set_first_paint_slide(None);
+}
+
+/// Called only after BB's ordinary teardown slide finishes.
+pub fn commit_lan_back(
+    chrome: &mut ShellChromeOwner,
+    main_menu: &mut MainMenuOwner,
+    multiplayer_shell_runtime: &mut MultiplayerShellRuntime,
+    lan: &mut Option<LanShellRuntime>,
+    dialogs: &mut DialogController,
+    lan_service: &mut Option<LanService>,
+    live_network: Option<&mut LiveCommandSession>,
+    session: &mut MatchSession,
+) {
+    multiplayer_shell_runtime.persist_lan_preferences();
+    *lan = None;
+    let fallback_name = multiplayer_shell_runtime.local_participant().name;
+    crate::app::lan_service::close(lan_service, live_network, session, &fallback_name);
+    #[cfg(target_os = "android")]
+    crate::util::lan_network::release();
+    session.leave_network();
+    super::shell_main_menu::close_single_player_shell(chrome, main_menu, dialogs);
+    dialogs.reset_to(DialogResourceId(0xE2));
+    chrome.set_first_paint_slide(None);
+}
+
+/// Open the LAN visit's physical sockets and report any failure in the LAN lobby UI.
+pub fn open_lan_service(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    targets: &mut ChatTargets<'_>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    lan_service: &mut Option<LanService>,
+    session: &MatchSession,
+    session_mode: SessionMode,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+) {
+    match crate::app::lan_service::open_service(
+        lan_service,
+        platform.network_build_version().to_owned(),
+        platform.capture.running(),
+    ) {
+        Ok(()) => {}
+        Err(crate::app::lan_service::LanOpenError::WaitingForOnlineDeparture) => {
+            report_error(
+                renderer,
+                targets,
+                dialogs,
+                shell_layout,
+                session,
+                session_mode,
+                strings,
+                sounds,
+                "VERA:WaitingForOnlineDeparture",
+            );
+        }
+        Err(crate::app::lan_service::LanOpenError::Io(error)) => {
+            log::error!("LAN socket initialization failed: {error}");
+            let key = if shell_layout.native_controls() {
+                "TXT_UNABLE_TO_CONNECT"
+            } else {
+                "VERA:LanPortsUnavailable"
+            };
+            report_error(
+                renderer,
+                targets,
+                dialogs,
+                shell_layout,
+                session,
+                session_mode,
+                strings,
+                sounds,
+                key,
+            );
+        }
+    }
+}
+
+pub fn local_lobby_row(name: &str) -> LanPlayerRow {
+    LanPlayerRow {
+        name: name.to_owned(),
+        color: None,
+        side_icon: None,
+        host: false,
+        accepted: false,
+    }
+}
+
+// Original5E87A0 populates AC117C..AC1194 in this order. The join caller
+// compares low-byte narrow labels exactly; case-insensitive matching is only
+// used for Create's duplicate game-name test.
+fn reserved_names(strings: &Strings) -> Vec<String> {
+    RESERVED_LABELS
+        .iter()
+        .map(|key| {
+            strings
+                .label(key, key)
+                .encode_utf16()
+                .map(|unit| unit as u8)
+                .take_while(|byte| *byte != 0)
+                .map(char::from)
+                .collect()
+        })
+        .collect()
+}
+
+// Create never reaches 5EE100 (its one caller is 5DF410's join), so a host may
+// take a sentinel name, as in gamemd. Guests then read the host's roster row
+// as that kind (5EDFC0; options.rs parsed_roster, which leaves @Waiting@ to
+// its name lookup and so keeps that host). Rare, since the host must type the
+// sentinel; whether such a room's start still agrees is not traced.
+fn create_error(lobby: &LanLobbyState, name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("TXT_NAME_BLANK")
+    } else if lobby
+        .games
+        .iter()
+        .any(|game| game.name.eq_ignore_ascii_case(name))
+    {
+        Some("TXT_GAMENAME_MUSTBE_UNIQUE")
+    } else {
+        None
+    }
+}
+
+fn join_error(lobby: &LanLobbyState, name: &str, reserved: &[String]) -> Option<&'static str> {
+    let selected = lobby.selected_game;
+    if selected < 1 {
+        Some("TXT_MUST_SELECT_GAME")
+    } else if lobby.game_count() < 2 || selected >= lobby.game_count() {
+        Some("TXT_NOTHING_TO_JOIN")
+    } else if let Some(key) = join_name_error(name, reserved) {
+        Some(key)
+    } else if lobby.selected_game().is_some_and(|game| !game.open) {
+        Some("TXT_GAME_IS_CLOSED")
+    } else {
+        None
+    }
+}
+
+/// 5DF410's checks of the name alone, between the selection and closed-game
+/// checks: blank, one of the labels or one of 5EE100's sentinels.
+fn join_name_error(name: &str, reserved: &[String]) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("TXT_NAME_ERROR")
+    } else if RESERVED_LITERALS.contains(&name) || reserved.iter().any(|value| value == name) {
+        Some("ERROR:NameIsReservedWord")
+    } else {
+        None
+    }
+}
+
+///005E0Bxx: rejection always emits TXT_REQUEST_DENIED, then these reasons
+/// additionally open the shared single-OK message box while servicing LAN.
+fn denial_modal(reason: u32, observer: bool) -> Option<&'static str> {
+    match reason {
+        0 => Some("TXT_NAME_MUSTBE_UNIQUE"),
+        1 => Some(if observer {
+            "TXT_OBSERVER_FULL"
+        } else {
+            "TXT_GAME_FULL"
+        }),
+        2 => Some("TXT_YOURGAME_OUTDATED"),
+        3 => Some("TXT_DESTGAME_OUTDATED"),
+        5 => Some("TXT_GAME_CANCELLED"),
+        6 => Some("TXT_MISMATCH"),
+        7 => Some("TXT_SERIAL_DUP"),
+        // VERA direct-client admission extends native version checks with the
+        // actual source build and enabled gameplay feature identity.
+        8 => Some("VERA:LanBuildDiffers"),
+        // VERA's rooms: the host kicked this player within five minutes;
+        // the online join ban's text (`0x7A5890`'s 0x80040072).
+        9 => Some("TXT_JOINBAN"),
+        _ => None,
+    }
+}
+
+fn show_modal(
+    renderer: &RendererState,
+    screen: &GameScreen,
+    observer: bool,
+    lan: &mut Option<LanShellRuntime>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    key: &'static str,
+) {
+    let runtime = lan.as_mut().expect("active BB");
+    runtime.modal = Some(key);
+    runtime.modal_body = None;
+    push_box(
+        renderer,
+        screen,
+        observer,
+        lan,
+        dialogs,
+        shell_layout,
+        box_spec(&[OK]),
+    );
+}
+
+/// A box's root with its buttons.
+/// OK takes Enter, and Escape when the box has no Cancel.
+fn box_spec(buttons: &[u16]) -> NodeSpec {
+    let label = |id| if id == CANCEL { "GUI:Cancel" } else { "GUI:OK" };
+    let cancel = if buttons.contains(&CANCEL) {
+        CANCEL
+    } else {
+        OK
+    };
+    let button = |id: &u16| {
+        NodeSpec::new(NodeKind::Button)
+            .id((*id).into())
+            .label(label(*id))
+            .with(Prop::Default, Value::Bool(*id == OK))
+            .with(Prop::Cancel, Value::Bool(*id == cancel))
+    };
+    NodeSpec::new(NodeKind::Dialog).children(buttons.iter().map(button))
+}
+
+/// Pushes the box `0xCE` with its widgets over BB, which lets go of the
+/// pointer.
+fn push_box(
+    renderer: &RendererState,
+    screen: &GameScreen,
+    observer: bool,
+    lan: &mut Option<LanShellRuntime>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    spec: NodeSpec,
+) {
+    let controller = &mut *dialogs;
+    controller.gui_mut().cancel_pointer();
+    controller.push_modal(MODAL);
+    if let Some(root) = controller.root_in(MODAL) {
+        page::ensure_built(controller.gui_mut(), root, || spec);
+    }
+    sync_gui(renderer, screen, observer, lan, dialogs, shell_layout);
+}
+
+/// Select the active LAN dialog's transcript; the shared chat owner retains
+/// all wrapping, row retention and scroll behavior for BB, BC and BD.
+pub fn append_chat(
+    renderer: &RendererState,
+    targets: &mut ChatTargets<'_>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &MatchSession,
+    session_mode: SessionMode,
+    line: LanChatLine,
+) {
+    append_chat_sent_at(
+        renderer,
+        targets,
+        dialogs,
+        shell_layout,
+        session,
+        session_mode,
+        line,
+        None,
+    );
+}
+
+/// [`append_chat`] for a line the WOL service sent at `sent_at` (Unix
+/// seconds): VERA20K Online's chat lobby shows that time, not the current one.
+pub fn append_chat_sent_at(
+    renderer: &RendererState,
+    targets: &mut ChatTargets<'_>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &MatchSession,
+    session_mode: SessionMode,
+    line: LanChatLine,
+    sent_at: Option<u64>,
+) {
+    let route = targets.route;
+    // WOL Quick Match's 0x117 is the top dialog with a 0x53F.
+    if route == ShellRoute::Wol
+        && crate::app::shell_wol::quick_match::page_open(targets.wol.as_ref())
+    {
+        crate::app::shell_wol::quick_match::append_line(
+            targets.wol.as_mut(),
+            dialogs,
+            renderer,
+            line,
+        );
+        return;
+    }
+    let setup = route == ShellRoute::NetworkSetup;
+    append_chat_to(
+        renderer,
+        targets,
+        dialogs,
+        shell_layout,
+        session,
+        session_mode,
+        setup,
+        !setup && route == ShellRoute::WolLobby,
+        line,
+        sent_at,
+    );
+}
+
+/// [`append_chat`] for a line of the game room's: VERA keeps a lobby
+/// visitor's room going hidden (docs/en/lobby-protocol.md "Visiting the lobby"),
+/// and the line goes to its transcript, not to the lobby page on screen.
+pub fn append_room_chat(
+    renderer: &RendererState,
+    targets: &mut ChatTargets<'_>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &MatchSession,
+    session_mode: SessionMode,
+    line: LanChatLine,
+) {
+    append_room_chat_sent_at(
+        renderer,
+        targets,
+        dialogs,
+        shell_layout,
+        session,
+        session_mode,
+        line,
+        None,
+    );
+}
+
+/// [`append_room_chat`] for a line the WOL service sent at `sent_at`.
+pub fn append_room_chat_sent_at(
+    renderer: &RendererState,
+    targets: &mut ChatTargets<'_>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &MatchSession,
+    session_mode: SessionMode,
+    line: LanChatLine,
+    sent_at: Option<u64>,
+) {
+    if crate::app::shell_wol::lobby::visiting(targets.wol.as_ref()) {
+        append_chat_to(
+            renderer,
+            targets,
+            dialogs,
+            shell_layout,
+            session,
+            session_mode,
+            true,
+            false,
+            line,
+            sent_at,
+        );
+    } else {
+        append_chat_sent_at(
+            renderer,
+            targets,
+            dialogs,
+            shell_layout,
+            session,
+            session_mode,
+            line,
+            sent_at,
+        );
+    }
+}
+
+/// The WOL lobby `0x113`'s transcript even while C2/C9 cover it: native
+/// keeps it in the shell stack, hidden, and its sinks still write to it.
+/// `sent_at` as for [`append_chat_sent_at`].
+pub fn append_wol_lobby_chat(
+    renderer: &RendererState,
+    wol: &mut Option<WolVisit>,
+    mut line: LanChatLine,
+    sent_at: Option<u64>,
+) {
+    // Only the modern chat lobby's lines show a time (the native shell UI
+    // stays as gamemd draws it).
+    if wol.as_ref().is_some_and(|visit| visit.modern_ui()) {
+        let now = crate::util::time::SystemTime::now()
+            .duration_since(crate::util::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        line.text = crate::ui::wol_chat::timed_line(line.text, sent_at, now);
+    }
+    // The online page's chat may be hidden behind its games: wrap to
+    // the log of its chat view.
+    let layout = crate::app::shell_wol::lobby::chat_layout(wol.as_ref(), &renderer.gpu);
+    let rect = layout
+        .control_rect(crate::ui::wol_lobby::CHAT_LOG)
+        .unwrap_or_default();
+    let width = crate::ui::lan_shell::chat_wrap_width(rect, layout.page.scale, 1.0);
+    let font = &renderer.bit_font;
+    let measure = |units: &[u16]| font.text_width(&String::from_utf16_lossy(units)) as i32;
+    if let Some(lobby) = wol.as_mut().and_then(|visit| visit.lobby_mut()) {
+        lobby.ui.append_chat(line, width, measure);
+        // The view button counts it while the games show.
+        lobby.ui.chat_arrived();
+    }
+}
+
+fn append_chat_to(
+    renderer: &RendererState,
+    targets: &mut ChatTargets<'_>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &MatchSession,
+    session_mode: SessionMode,
+    setup: bool,
+    wol_lobby: bool,
+    line: LanChatLine,
+    sent_at: Option<u64>,
+) {
+    if !setup && wol_lobby {
+        append_wol_lobby_chat(renderer, targets.wol, line, sent_at);
+        return;
+    }
+    let setup_dialog = setup.then(|| {
+        crate::app::shell_network_setup::dialog(
+            targets.wol.as_ref(),
+            shell_layout,
+            session,
+            session_mode,
+        )
+    });
+    let (rect, scale, text) = if let Some(dialog) = setup_dialog {
+        let layout = crate::app::input::multiplayer_setup::page_layout(&renderer.gpu, dialog);
+        (layout.chat_log, layout.page.scale, layout.chat_text_scale())
+    } else {
+        let layout = layout(&renderer.gpu, shell_layout.wide());
+        (
+            layout.rect(CHAT_LOG).unwrap_or_default(),
+            layout.page.scale,
+            1.0,
+        )
+    };
+    let width = crate::ui::lan_shell::chat_wrap_width(rect, scale, text);
+    let setup_page = setup_dialog.map(|dialog| dialog.page().dialog);
+    let font = &renderer.bit_font;
+    let measure = |units: &[u16]| font.text_width(&String::from_utf16_lossy(units)) as i32;
+    let controller = dialogs;
+    // The transcript and its log's list, which keeps the view.
+    let (chat, gui, list) = if let Some(page) = setup_page {
+        let list = controller.control(page, crate::ui::multiplayer_setup::CHAT_LOG);
+        let Some(ui) = targets.multiplayer_setup.as_mut() else {
+            return;
+        };
+        // A room hidden behind the lobby keeps its log's view parked.
+        if list.is_none()
+            && let Some(parked) = ui.parked_chat.as_mut()
+        {
+            let metrics = ListMetrics::for_text(scale, text);
+            let visible = ShellListGeometry::new(rect, 0, 0, metrics).visible_rows;
+            let log = |rows, dropped| parked.log(rows, dropped, visible);
+            ui.chat.append_message(line, width, measure, log);
+            return;
+        }
+        (&mut ui.chat, controller.gui_mut(), list)
+    } else {
+        let list = controller.control(PAGE.dialog, CHAT_LOG);
+        let Some(runtime) = targets.lan.as_deref_mut().and_then(Option::as_mut) else {
+            return;
+        };
+        (&mut runtime.lobby.chat, controller.gui_mut(), list)
+    };
+    chat.append_message(line, width, measure, log_to(gui, list));
+}
+
+/// Append the line `key` (a CSF or `VERA:` label, [`crate::i18n::label`]) to
+/// the active lobby's or room's chat ([`append_chat`]), with the system error
+/// sound.
+pub fn report_error(
+    renderer: &RendererState,
+    targets: &mut ChatTargets<'_>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &MatchSession,
+    session_mode: SessionMode,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+    key: &str,
+) {
+    let text = strings.label(key, key).encode_utf16().collect();
+    //5E2700 uses -1 for the ordinary yellow message color.
+    append_chat(
+        renderer,
+        targets,
+        dialogs,
+        shell_layout,
+        session,
+        session_mode,
+        LanChatLine {
+            text,
+            color: u32::MAX,
+        },
+    );
+    sounds.push(UiSound::SystemError);
+}
+
+/// What the lobby does for `action`. Create (stock BB) and Back return their
+/// leave as the step.
+#[must_use]
+pub fn dispatch(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    targets: &mut ChatTargets<'_>,
+    multiplayer_shell_runtime: &mut MultiplayerShellRuntime,
+    room_prefs: &OnlineRoomPrefsOwner,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    lan_service: &mut Option<LanService>,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+    action: LanLobbyAction,
+) -> Option<LanLobbyStep> {
+    let name = multiplayer_shell_runtime.local_participant().name;
+    let observer = multiplayer_shell_runtime.lan_observer();
+    if matches!(
+        action,
+        LanLobbyAction::Create { .. } | LanLobbyAction::Join { .. }
+    ) && crate::app::lan_service::unavailable(platform.capture.running(), lan_service.as_ref())
+    {
+        // Without its sockets the room would be one nobody sees: try them
+        // again, and say why when they are still taken.
+        open_lan_service(
+            platform,
+            renderer,
+            targets,
+            dialogs,
+            shell_layout,
+            lan_service,
+            session,
+            session_mode,
+            strings,
+            sounds,
+        );
+        if crate::app::lan_service::unavailable(platform.capture.running(), lan_service.as_ref()) {
+            if let Some(runtime) = targets.lan.as_deref_mut().and_then(Option::as_mut) {
+                runtime.lobby.set_enabled(true);
+            }
+            return None;
+        }
+    }
+    match action {
+        // VERA's room limits are modal within BB (0x005DDBD0). Stock BB's
+        // Create command goes straight to room setup.
+        LanLobbyAction::Create { observe: _ } if !shell_layout.native_controls() => {
+            let limits = room_prefs.room_limits();
+            let lan = targets.lan.as_deref_mut().expect("active BB slot");
+            lan.as_mut().expect("active BB").creating = true;
+            let choices = crate::ui::room_limits::widgets(limits, ROOM_PLAYERS, ROOM_SPECTATORS);
+            let align = crate::ui::shell::geom::ShellAlign::H_RIGHT
+                | crate::ui::shell::geom::ShellAlign::V_CENTER;
+            let caption = crate::ui::wol_page::static_text(
+                ROOM_PLAYERS_CAPTION,
+                Some("VERA:MaxPlayers"),
+                align,
+            );
+            push_box(
+                renderer,
+                screen,
+                observer,
+                lan,
+                dialogs,
+                shell_layout,
+                box_spec(&[OK, CANCEL]).children(choices).child(caption),
+            );
+            None
+        }
+        LanLobbyAction::Create { observe: _ } => {
+            let lan = targets.lan.as_deref_mut().expect("active BB slot");
+            create(
+                renderer,
+                screen,
+                multiplayer_shell_runtime,
+                lan,
+                dialogs,
+                shell_layout,
+                session,
+                &name,
+            )
+        }
+        LanLobbyAction::Join { game_id, observe } => {
+            session.take_network_room_return();
+            let reserved = reserved_names(strings);
+            let error = {
+                let runtime = targets
+                    .lan
+                    .as_deref()
+                    .and_then(Option::as_ref)
+                    .expect("active BB");
+                join_error(&runtime.lobby, &name, &reserved)
+            };
+            if let Some(key) = error {
+                targets
+                    .lan
+                    .as_deref_mut()
+                    .and_then(Option::as_mut)
+                    .expect("active BB")
+                    .lobby
+                    .set_enabled(true);
+                report_error(
+                    renderer,
+                    targets,
+                    dialogs,
+                    shell_layout,
+                    session,
+                    session_mode,
+                    strings,
+                    sounds,
+                    key,
+                );
+            } else if let Some(game_id) = game_id {
+                let runtime = targets
+                    .lan
+                    .as_deref_mut()
+                    .and_then(Option::as_mut)
+                    .expect("active BB");
+                runtime.pending_join = Some(PendingJoin {
+                    game_id,
+                    observe,
+                    expires: Instant::now() + JOIN_TIMEOUT,
+                    canceling: false,
+                });
+                runtime.lobby.selection_enabled = false;
+                runtime
+                    .requests
+                    .push(LanServiceRequest::Join { game_id, observe });
+            }
+            None
+        }
+        LanLobbyAction::Back => Some(LanLobbyStep::Back),
+        LanLobbyAction::ObserverChanged(value) => {
+            multiplayer_shell_runtime.set_lan_observer(value);
+            None
+        }
+        LanLobbyAction::NameChanged(value) => {
+            multiplayer_shell_runtime.set_lan_name(&value);
+            // The row shows the name as sent, as the service's rebuild does.
+            let name = multiplayer_shell_runtime.local_participant().name;
+            let runtime = targets
+                .lan
+                .as_deref_mut()
+                .and_then(Option::as_mut)
+                .expect("active BB");
+            runtime.requests.push(LanServiceRequest::NameChanged);
+            // Local discovery row is a projection. It is always first only
+            // when looking at the Lobby sentinel, never a selected game's roster.
+            // 0x541's handler rebuilds the roster (0x005DAFE0), so a selected
+            // own row loses its selection with its old name.
+            if runtime.lobby.selected_game == 0 {
+                let mut players = runtime.lobby.players.clone();
+                match players.first_mut() {
+                    Some(local) => local.name = name,
+                    None => players.push(local_lobby_row(&name)),
+                }
+                runtime.lobby.replace_players(players);
+            }
+            None
+        }
+        LanLobbyAction::SendChat(message) => {
+            let mut display: Vec<u16> = format!("[{name}] ").encode_utf16().collect();
+            display.extend_from_slice(&message);
+            append_chat(
+                renderer,
+                targets,
+                dialogs,
+                shell_layout,
+                session,
+                session_mode,
+                LanChatLine {
+                    text: display,
+                    // `0x005DDEB9..0x005DDECA`: the echo uses `[0x7EEF44]`;
+                    // the packet's `[0x7EEF2C]` is `lan_service::chat_packet`'s.
+                    color: 0x0040_FFFF,
+                },
+            );
+            targets
+                .lan
+                .as_deref_mut()
+                .and_then(Option::as_mut)
+                .expect("active BB")
+                .requests
+                .push(LanServiceRequest::Chat { text: message });
+            None
+        }
+        LanLobbyAction::SelectGame { game_id, change } => {
+            targets
+                .lan
+                .as_deref_mut()
+                .and_then(Option::as_mut)
+                .expect("active BB")
+                .select_game(&name, game_id, change);
+            None
+        }
+    }
+}
+
+/// Only declared service events mutate discovery/request state. None of them
+/// leaves the lobby; an accepted join does ([`join_accepted`]).
+pub fn service_event(
+    renderer: &RendererState,
+    screen: &GameScreen,
+    targets: &mut ChatTargets<'_>,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    mods: &Mods,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    process_assets: &ProcessAssets,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+    event: LanServiceEvent,
+) {
+    if targets.route != ShellRoute::LanLobby {
+        return;
+    }
+    if targets.lan.as_deref().and_then(Option::as_ref).is_none() {
+        return;
+    }
+    match event {
+        LanServiceEvent::Games(games) => {
+            let (notices, selection) = {
+                let runtime = targets
+                    .lan
+                    .as_deref_mut()
+                    .and_then(Option::as_mut)
+                    .expect("checked");
+                let notices = discovery_notices(&runtime.lobby.games, &games);
+                let selection = runtime.lobby.replace_games(games);
+                (notices, selection)
+            };
+            for (name, open, new_record) in notices {
+                discovery_notice(
+                    renderer,
+                    targets,
+                    dialogs,
+                    shell_layout,
+                    session,
+                    session_mode,
+                    strings,
+                    sounds,
+                    &name,
+                    open,
+                    new_record,
+                );
+            }
+            // A refresh only clamps the selection (`replace_games`), which
+            // `dispatch` takes no step for: its arm runs here directly.
+            if let Some(LanLobbyAction::SelectGame { game_id, change }) = selection {
+                let name = multiplayer_shell_runtime.local_participant().name;
+                targets
+                    .lan
+                    .as_deref_mut()
+                    .and_then(Option::as_mut)
+                    .expect("active BB")
+                    .select_game(&name, game_id, change);
+            }
+            rejoin_host(
+                renderer,
+                targets,
+                multiplayer_shell_runtime,
+                dialogs,
+                shell_layout,
+                session,
+                session_mode,
+                strings,
+                sounds,
+            );
+        }
+        LanServiceEvent::Players { game_id, players } => {
+            let runtime = targets
+                .lan
+                .as_deref_mut()
+                .and_then(Option::as_mut)
+                .expect("checked");
+            if runtime.lobby.selected_game().map(|game| game.id) == game_id {
+                runtime.lobby.replace_players(players);
+            }
+        }
+        LanServiceEvent::JoinDenied { game_id, reason } => {
+            let message = {
+                let runtime = targets
+                    .lan
+                    .as_deref_mut()
+                    .and_then(Option::as_mut)
+                    .expect("checked");
+                let Some(pending) = runtime
+                    .pending_join
+                    .as_ref()
+                    .filter(|pending| pending.game_id == game_id && !pending.canceling)
+                else {
+                    return;
+                };
+                let message = denial_modal(reason, pending.observe);
+                runtime.release_request();
+                message
+            };
+            report_error(
+                renderer,
+                targets,
+                dialogs,
+                shell_layout,
+                session,
+                session_mode,
+                strings,
+                sounds,
+                "TXT_REQUEST_DENIED",
+            );
+            if let Some(message) = message {
+                let observer = multiplayer_shell_runtime.lan_observer();
+                let lan = targets.lan.as_deref_mut().expect("active BB slot");
+                show_modal(renderer, screen, observer, lan, dialogs, shell_layout, message);
+            }
+            // VERA: the host compared the rules hash, and retail's text for
+            // it sends the player to Westwood. Say what this game changes.
+            if reason == 6 {
+                let body = crate::app::shell_network_setup::agreement::rules_differ_text(
+                    mods,
+                    process_assets,
+                );
+                if let Some(runtime) = targets.lan.as_deref_mut().and_then(Option::as_mut) {
+                    runtime.modal_body = Some(body);
+                }
+            }
+        }
+        LanServiceEvent::JoinCanceled { game_id } => {
+            let runtime = targets
+                .lan
+                .as_deref_mut()
+                .and_then(Option::as_mut)
+                .expect("checked");
+            if runtime
+                .pending_join
+                .as_ref()
+                .is_some_and(|pending| pending.game_id == game_id && pending.canceling)
+            {
+                runtime.release_request();
+            }
+        }
+    }
+}
+
+/// The host accepted the pending join: the lobby's leave to the joined setup
+/// is the returned step. Accepted data is moved into the transition and then
+/// MatchSession, never cached as a second participant table. Stale replies
+/// cannot accept a different pending game.
+#[must_use]
+pub fn join_accepted(
+    route: ShellRoute,
+    lan: &mut Option<LanShellRuntime>,
+    accepted: LanJoinAcceptance,
+) -> Option<LanLobbyStep> {
+    if route != ShellRoute::LanLobby {
+        return None;
+    }
+    let runtime = lan.as_mut()?;
+    if !runtime
+        .pending_join
+        .as_ref()
+        .is_some_and(|pending| pending.game_id == accepted.game_id && !pending.canceling)
+    {
+        return None;
+    }
+    runtime.pending_join = None;
+    Some(LanLobbyStep::JoinAccepted(accepted))
+}
+
+/// VERA: a returning guest joins its host's room as soon as it is listed.
+/// The name box stays live while it waits, so the name passes Join's checks
+/// first.
+fn rejoin_host(
+    renderer: &RendererState,
+    targets: &mut ChatTargets<'_>,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+) {
+    let observe = multiplayer_shell_runtime.lan_observer();
+    let name = multiplayer_shell_runtime.local_participant().name;
+    let name_error = join_name_error(&name, &reserved_names(strings));
+    let Some(end) = targets
+        .lan
+        .as_deref_mut()
+        .and_then(Option::as_mut)
+        .and_then(|runtime| runtime.rejoin_host(session, observe, name_error, Instant::now()))
+    else {
+        return;
+    };
+    let host = match end {
+        RejoinEnd::HostDidNotReturn(host) => host,
+        RejoinEnd::NameRefused(key) => {
+            return report_error(
+                renderer,
+                targets,
+                dialogs,
+                shell_layout,
+                session,
+                session_mode,
+                strings,
+                sounds,
+                key,
+            );
+        }
+    };
+    let text = crate::i18n::tr_fill("VERA:LanHostDidNotReturn", &[("host", &host)]);
+    append_chat(
+        renderer,
+        targets,
+        dialogs,
+        shell_layout,
+        session,
+        session_mode,
+        LanChatLine {
+            text: text.encode_utf16().collect(),
+            color: u32::MAX,
+        },
+    );
+}
+
+/// Type1 discovery5E0218..5E04E0. The existing discovery projection owns the
+/// previous open flag. Missing/unchanged/initially-closed rows are silent.
+fn discovery_notices(old: &[LanGameRow], incoming: &[LanGameRow]) -> Vec<(String, bool, bool)> {
+    incoming
+        .iter()
+        .filter_map(|game| match old.iter().find(|old| old.id == game.id) {
+            Some(old) if old.open != game.open => Some((game.name.clone(), game.open, false)),
+            None if game.open => Some((game.name.clone(), true, true)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn discovery_notice(
+    renderer: &RendererState,
+    targets: &mut ChatTargets<'_>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &MatchSession,
+    session_mode: SessionMode,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+    name: &str,
+    open: bool,
+    new_record: bool,
+) {
+    let key = if open {
+        "TXT_S_FORMED_NEW_GAME"
+    } else {
+        "TXT_GAME_NOW_IN_PROGRESS"
+    };
+    let text = crate::assets::csf_file::format_csf(
+        &strings.label(key, key),
+        &[crate::assets::csf_file::CsfArg::Str(name)],
+    );
+    let sound = if open {
+        UiSound::GameForming
+    } else {
+        UiSound::GameClosed
+    };
+    // Existing-row transitions play5E030A before chat5E031E; new open ads
+    // append5E04C1 before playing5E04E0. Both run only in membership0/1 (BB).
+    if !new_record {
+        sounds.push(sound);
+    }
+    append_chat(
+        renderer,
+        targets,
+        dialogs,
+        shell_layout,
+        session,
+        session_mode,
+        LanChatLine {
+            text: text.encode_utf16().collect(),
+            color: u32::MAX,
+        },
+    );
+    if new_record {
+        sounds.push(sound);
+    }
+}
+
+/// Create the game named `name`: a name the lobby refuses opens its notice,
+/// and any other returns the leave to the room as the step.
+#[must_use]
+fn create(
+    renderer: &RendererState,
+    screen: &GameScreen,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    lan: &mut Option<LanShellRuntime>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    name: &str,
+) -> Option<LanLobbyStep> {
+    // Opening the picker is reversible; retire an old room wait on confirmation.
+    session.take_network_room_return();
+    let observe = multiplayer_shell_runtime.lan_create_observer();
+    let error = create_error(&lan.as_ref().expect("active BB").lobby, name);
+    if let Some(key) = error {
+        lan.as_mut().expect("active BB").lobby.set_enabled(true);
+        let observer = multiplayer_shell_runtime.lan_observer();
+        show_modal(renderer, screen, observer, lan, dialogs, shell_layout, key);
+        None
+    } else {
+        Some(LanLobbyStep::Create { observe })
+    }
+}
+
+/// The Create Game box's OK keeps its limits for the room and creates it,
+/// returning [`create`]'s step; Cancel returns to the lobby.
+#[must_use]
+pub fn close_create_box(
+    renderer: &RendererState,
+    screen: &GameScreen,
+    multiplayer_shell_runtime: &MultiplayerShellRuntime,
+    room_prefs: &mut OnlineRoomPrefsOwner,
+    lan: &mut Option<LanShellRuntime>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &mut MatchSession,
+    confirmed: bool,
+) -> Option<LanLobbyStep> {
+    let runtime = lan.as_mut().filter(|runtime| runtime.creating)?;
+    runtime.creating = false;
+    let limits = room_limits(room_prefs, dialogs);
+    dialogs.pop();
+    if confirmed {
+        room_prefs.set_room_limits(limits);
+        let name = multiplayer_shell_runtime.local_participant().name;
+        return create(
+            renderer,
+            screen,
+            multiplayer_shell_runtime,
+            lan,
+            dialogs,
+            shell_layout,
+            session,
+            &name,
+        );
+    }
+    if let Some(runtime) = lan.as_mut() {
+        runtime.lobby.set_enabled(true);
+    }
+    None
+}
+
+pub fn acknowledge(lan: &mut Option<LanShellRuntime>, dialogs: &mut DialogController) {
+    if let Some(runtime) = lan.as_mut() {
+        runtime.modal = None;
+        runtime.modal_body = None;
+    }
+    dialogs.pop();
+}
+
+/// VERA's Esc menu (`app::shell_menu`): the create box and notices keep Esc.
+pub fn leaves_escape(lan: Option<&LanShellRuntime>) -> bool {
+    lan.is_some_and(|runtime| !runtime.creating && runtime.modal.is_none())
+}
+
+/// Whether the Create Game box or a LAN lobby notice modal is currently up.
+pub fn modal_or_creating(lan: Option<&LanShellRuntime>) -> bool {
+    lan.is_some_and(|runtime| runtime.creating || runtime.modal.is_some())
+}
+
+/// Process a keyboard press inside BB's edit widgets and return the resulting
+/// lobby actions.
+pub fn key_actions(
+    lan: &mut Option<LanShellRuntime>,
+    dialogs: &mut DialogController,
+    code: Option<KeyCode>,
+    text: Option<&str>,
+) -> Vec<LanLobbyAction> {
+    let Some(runtime) = lan.as_mut() else {
+        return Vec::new();
+    };
+    crate::ui::lan_shell::key(dialogs, &mut runtime.lobby, code, text)
+}
+
+/// Select a row in the games list (and optionally activate Join on double click).
+pub fn select_games_row(
+    lan: &mut Option<LanShellRuntime>,
+    row: usize,
+    double_click: bool,
+    observer: bool,
+) -> Vec<LanLobbyAction> {
+    let Some(runtime) = lan.as_mut() else {
+        return Vec::new();
+    };
+    let selection = runtime.lobby.select_game(row);
+    let join = double_click
+        .then(|| runtime.lobby.activate(JOIN, observer))
+        .flatten();
+    selection.into_iter().chain(join).collect()
+}
+
+/// Select a row in the players list; returns whether the selection changed.
+pub fn select_players_row(lan: &mut Option<LanShellRuntime>, row: usize) -> bool {
+    lan.as_mut()
+        .is_some_and(|runtime| runtime.lobby.select_player(row))
+}
+
+/// The chat NewEdit while it takes keys, for the input method
+/// (`app::input::ime`). The name edit takes byte text only, so it keeps
+/// plain key text. Android routes every GUI edit through `ImeTarget::Gui`.
+#[cfg(not(target_os = "android"))]
+pub fn ime_chat_rect(
+    gpu: &GpuContext,
+    screen: &GameScreen,
+    route: ShellRoute,
+    lan: Option<&LanShellRuntime>,
+    dialogs: &DialogController,
+    shell_layout: &ShellLayout,
+    input_blocked: bool,
+) -> Option<crate::ui::shell::geom::RectPx> {
+    let routed = *screen == GameScreen::MainMenu && route == ShellRoute::LanLobby && !input_blocked;
+    let chat = dialogs.focused_control(PAGE.dialog) == Some(CHAT);
+    lan.filter(|runtime| {
+        routed && runtime.modal.is_none() && !runtime.creating && runtime.lobby.enabled && chat
+    })
+    .map(|_| {
+        let layout = layout(gpu, shell_layout.wide());
+        layout.chat_text().unwrap_or_default()
+    })
+}
+
+/// Builds BB's widgets once (the name edit with the lobby's name, the chat
+/// edit focused) and puts them on the layout and on the lobby: the lists'
+/// rows, selections and tops (the chat log's follows new lines), the edits'
+/// view of their caret, the observer box and whether the page takes input;
+/// and the box over it, if any, on its layout.
+pub fn sync_gui(
+    renderer: &RendererState,
+    screen: &GameScreen,
+    observer: bool,
+    lan: &mut Option<LanShellRuntime>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+) {
+    let layout = layout(&renderer.gpu, shell_layout.wide());
+    let create = create_box_layout(&renderer.gpu);
+    let (width, height) = (
+        renderer.render_width(screen) as i32,
+        renderer.render_height(screen) as i32,
+    );
+    let font = &renderer.bit_font;
+    let Some(runtime) = lan.as_mut() else {
+        return;
+    };
+    let controller = dialogs;
+    let (Some(root), boxed) = (controller.root_in(PAGE.dialog), controller.root_in(MODAL)) else {
+        return;
+    };
+    controller.set_scale_in(PAGE.dialog, layout.page.scale);
+    if page::ensure_built(controller.gui_mut(), root, spec) {
+        let name = runtime.lobby.notified_name.clone();
+        controller.set_text(PAGE.dialog, NAME, &name);
+        controller.focus_control(PAGE.dialog, Some(CHAT));
+    }
+    let gui = controller.gui_mut();
+    page::sync_rects(gui, root, |id| {
+        // The chat edit takes the room's row beside a touch send key, or its
+        // native place when the key is off (chat_text answers both).
+        if id == CHAT
+            && let Some(rect) = layout.chat_text()
+        {
+            return Some(rect);
+        }
+        layout.widget_rect(id)
+    });
+    let lobby = &mut runtime.lobby;
+    let _ = gui.set(root, Prop::Enabled, Value::Bool(lobby.enabled));
+    // The observer image `0x75F` toggles like its box, anywhere on it.
+    for id in [OBSERVER_TOGGLE, OBSERVER_IMAGE] {
+        page::set(gui, root, id, Prop::Checked, Value::Bool(observer));
+    }
+    let image = layout.rect(OBSERVER_IMAGE).unwrap_or_default();
+    page::set(gui, root, OBSERVER_IMAGE, Prop::HitRect, Value::Rect(image));
+    let metrics = ListMetrics::scaled(layout.page.scale);
+    if let Some(log) = gui.find_id(root, CHAT_LOG.into()) {
+        let _ = gui.log_rows(log, lobby.chat.lines.len(), 0);
+        page::set(gui, root, CHAT_LOG, Prop::Selected, Value::Int(-1));
+    }
+    for (id, count, selected) in [
+        (GAMES, lobby.game_count(), Some(lobby.selected_game)),
+        (PLAYERS, lobby.players.len(), lobby.selected_player),
+    ] {
+        let rect = layout.rect(id).unwrap_or_default();
+        let top = page::int(gui, root, id, Prop::Top).unwrap_or(0).max(0) as usize;
+        // Discovery or a resized window may leave the top past the range.
+        let top = top.min(ShellListGeometry::new(rect, count, 0, metrics).max_top);
+        let selected = selected.map_or(-1, |row| row as i32);
+        for (prop, value) in [
+            (Prop::RowCount, count as i32),
+            (Prop::Top, top as i32),
+            (Prop::Selected, selected),
+        ] {
+            page::set(gui, root, id, prop, Value::Int(value));
+        }
+    }
+    for id in [NAME, CHAT] {
+        if let Some(edit) = gui.find_id(root, id.into()) {
+            let _ = gui.keep_caret_in_view(edit, &|text| font.text_width(text));
+        }
+    }
+    if let Some(boxed) = boxed {
+        if runtime.creating {
+            controller.set_scale_in(MODAL, create.scale);
+        }
+        let gui = controller.gui_mut();
+        let ok = match runtime.creating {
+            true => create.ok,
+            false => crate::ui::shell::modal::menu_message_box(1, width, height).button(0),
+        };
+        page::sync_rects(gui, boxed, |id| match id {
+            OK => Some(ok),
+            CANCEL => Some(create.cancel),
+            ROOM_PLAYERS => Some(create.room.players),
+            ROOM_PLAYERS_CAPTION => Some(create.room.players_label),
+            ROOM_SPECTATORS => Some(create.room.spectators),
+            _ => None,
+        });
+    }
+}
+
+/// The limits VERA's Create Game box shows.
+pub fn room_limits(
+    room_prefs: &OnlineRoomPrefsOwner,
+    dialogs: &DialogController,
+) -> RoomLimits {
+    let controller = dialogs;
+    let (gui, root) = (controller.gui(), controller.root_in(MODAL));
+    root.map_or(room_prefs.room_limits(), |root| RoomLimits {
+        players: page::int(gui, root, ROOM_PLAYERS, Prop::Pos).unwrap_or_default() as u8,
+        spectators: page::checked(gui, root, ROOM_SPECTATORS),
+    })
+}
+
+/// List `id`'s top row as its widget holds it.
+pub fn list_top(controller: &DialogController, id: u16) -> usize {
+    let top = controller
+        .root_in(PAGE.dialog)
+        .and_then(|root| page::int(controller.gui(), root, id, Prop::Top));
+    top.unwrap_or(0).max(0) as usize
+}
+
+/// Whether BB itself takes the pointer: no box covers it.
+pub fn on_top(controller: &DialogController) -> bool {
+    controller.top_id() == Some(PAGE.dialog)
+}
+
+/// What the lobby makes of control `id`'s activation; its step is returned.
+#[must_use]
+pub fn lobby_command(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    targets: &mut ChatTargets<'_>,
+    multiplayer_shell_runtime: &mut MultiplayerShellRuntime,
+    room_prefs: &OnlineRoomPrefsOwner,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    lan_service: &mut Option<LanService>,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+    id: u16,
+) -> Option<LanLobbyStep> {
+    let observer = multiplayer_shell_runtime.lan_observer();
+    let action = targets
+        .lan
+        .as_deref_mut()
+        .and_then(Option::as_mut)
+        .and_then(|runtime| runtime.lobby.activate(id, observer))?;
+    dispatch(
+        platform,
+        renderer,
+        screen,
+        targets,
+        multiplayer_shell_runtime,
+        room_prefs,
+        dialogs,
+        shell_layout,
+        lan_service,
+        session,
+        session_mode,
+        strings,
+        sounds,
+        action,
+    )
+}
+
+/// Check the pending join timeout and return the next join expiry deadline, if any.
+pub fn poll_pending_join(
+    renderer: &RendererState,
+    targets: &mut ChatTargets<'_>,
+    dialogs: &mut DialogController,
+    shell_layout: &ShellLayout,
+    session: &MatchSession,
+    session_mode: SessionMode,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+) -> Option<Instant> {
+    let now = Instant::now();
+    let expired = {
+        let runtime = targets.lan.as_deref_mut().and_then(Option::as_mut)?;
+        if let Some(request) = runtime
+            .pending_join
+            .as_mut()
+            .filter(|request| !request.canceling && now >= request.expires)
+        {
+            // Native5DF410 bounds the request by600 wall buckets. VERA also
+            // retires a possibly committed UDP admission before enabling retry;
+            // an old reply may not enter setup after the timeout was reported.
+            request.canceling = true;
+            let game_id = request.game_id;
+            runtime
+                .requests
+                .push(LanServiceRequest::CancelJoin { game_id });
+            true
+        } else {
+            false
+        }
+    };
+    if expired {
+        // Native reports a timeout as a denial; VERA says nothing answered.
+        let key = if shell_layout.native_controls() {
+            "TXT_REQUEST_DENIED"
+        } else {
+            "VERA:LanJoinNoAnswer"
+        };
+        report_error(
+            renderer,
+            targets,
+            dialogs,
+            shell_layout,
+            session,
+            session_mode,
+            strings,
+            sounds,
+            key,
+        );
+    }
+    targets
+        .lan
+        .as_deref()
+        .and_then(Option::as_ref)?
+        .pending_join
+        .as_ref()
+        .filter(|request| !request.canceling)
+        .map(|request| request.expires)
+}
+
+#[cfg(all(test, tests_app_online))]
+mod tests {
+    use super::*;
+    use crate::app::match_runtime::session::NetworkRoomReturn;
+
+    #[test]
+    fn discovery_notifies_formation_and_open_flag_changes_without_repeating_advertisements() {
+        let mut lobby = LanLobbyState::new("Tester");
+        let open = LanGameRow {
+            id: 7,
+            name: "Host".into(),
+            open: true,
+        };
+        let closed = LanGameRow {
+            id: 8,
+            name: "Already playing".into(),
+            open: false,
+        };
+        let advertised = vec![open.clone(), closed];
+        assert_eq!(
+            discovery_notices(&lobby.games, &advertised),
+            vec![("Host".into(), true, true)]
+        );
+        lobby.replace_games(advertised.clone());
+        assert!(discovery_notices(&lobby.games, &advertised).is_empty());
+
+        let mut started = open.clone();
+        started.open = false;
+        assert_eq!(
+            discovery_notices(&lobby.games, &[started.clone()]),
+            vec![("Host".into(), false, false)]
+        );
+        lobby.replace_games(vec![started]);
+        assert_eq!(
+            discovery_notices(&lobby.games, &[open]),
+            vec![("Host".into(), true, false)]
+        );
+        assert!(discovery_notices(&lobby.games, &[]).is_empty());
+    }
+
+    #[test]
+    fn native_create_and_join_have_different_name_rules_and_error_surfaces() {
+        let mut lobby = LanLobbyState::new("@Open@");
+        assert_eq!(create_error(&lobby, ""), Some("TXT_NAME_BLANK"));
+        assert_eq!(create_error(&lobby, "@Open@"), None);
+        assert_eq!(join_error(&lobby, "", &[]), Some("TXT_MUST_SELECT_GAME"));
+        lobby.replace_games(vec![LanGameRow {
+            id: 7,
+            name: "Alice".into(),
+            open: false,
+        }]);
+        lobby.select_game(1);
+        assert_eq!(
+            create_error(&lobby, "aLiCe"),
+            Some("TXT_GAMENAME_MUSTBE_UNIQUE")
+        );
+        assert_eq!(join_error(&lobby, "", &[]), Some("TXT_NAME_ERROR"));
+        assert_eq!(
+            join_error(&lobby, "@Open@", &[]),
+            Some("ERROR:NameIsReservedWord")
+        );
+        assert_eq!(
+            join_error(&lobby, "@open@", &[]),
+            Some("TXT_GAME_IS_CLOSED")
+        );
+        lobby.games[0].open = true;
+        assert_eq!(join_error(&lobby, "@open@", &[]), None);
+        assert_eq!(join_error(&lobby, "<Open>", &[]), None);
+    }
+    #[test]
+    fn a_returning_guest_joins_its_host_room_once_it_is_open() {
+        let now = Instant::now();
+        let mut runtime = LanShellRuntime::new("Guest");
+        runtime.take_service_requests();
+        let mut session = MatchSession::default();
+        session.enter_network(NetworkReturnContext::LanLobby);
+        session.wait_for_lan_room("Host".into(), 7, now);
+        let game = |id, name: &str, open| LanGameRow {
+            id,
+            name: name.into(),
+            open,
+        };
+        runtime
+            .lobby
+            .replace_games(vec![game(8, "Host", true), game(7, "host", false)]);
+        assert_eq!(runtime.rejoin_host(&mut session, false, None, now), None);
+        assert_eq!(runtime.pending_game(), None);
+        runtime
+            .lobby
+            .replace_games(vec![game(8, "Host", true), game(7, "host", true)]);
+        runtime.rejoin_host(&mut session, true, None, now);
+        assert_eq!(runtime.pending_game(), Some(7));
+        assert!(matches!(
+            runtime.take_service_requests().as_slice(),
+            [LanServiceRequest::Join {
+                game_id: 7,
+                observe: true
+            }]
+        ));
+        assert_eq!(session.take_network_room_return(), NetworkRoomReturn::Lobby);
+
+        let mut late = LanShellRuntime::new("Guest");
+        session.wait_for_lan_room("Host".into(), 7, now);
+        let now = now + Duration::from_secs(120);
+        late.lobby.replace_games(vec![game(7, "Host", true)]);
+        assert_eq!(
+            late.rejoin_host(&mut session, false, None, now),
+            Some(RejoinEnd::HostDidNotReturn("Host".into()))
+        );
+        assert_eq!(late.pending_game(), None);
+        assert_eq!(session.take_network_room_return(), NetworkRoomReturn::Lobby);
+
+        // Renamed to a sentinel while it waited: told, as Join would be.
+        let mut renamed = LanShellRuntime::new("@Open@");
+        renamed.take_service_requests();
+        session.wait_for_lan_room("Host".into(), 7, now);
+        renamed.lobby.replace_games(vec![game(7, "Host", true)]);
+        let refused = join_name_error("@Open@", &[]);
+        assert_eq!(
+            renamed.rejoin_host(&mut session, false, refused, now),
+            Some(RejoinEnd::NameRefused("ERROR:NameIsReservedWord"))
+        );
+        assert_eq!(renamed.pending_game(), None);
+        assert!(renamed.take_service_requests().is_empty());
+        assert_eq!(session.take_network_room_return(), NetworkRoomReturn::Lobby);
+    }
+
+    #[test]
+    fn pending_join_disables_admission_until_a_service_result_releases_it() {
+        let mut runtime = LanShellRuntime::new("Tester");
+        runtime.lobby.replace_games(vec![LanGameRow {
+            id: 7,
+            name: "Host".into(),
+            open: true,
+        }]);
+        runtime.lobby.select_game(1);
+        assert_eq!(
+            runtime.lobby.activate(JOIN, false),
+            Some(LanLobbyAction::Join {
+                game_id: Some(7),
+                observe: false
+            })
+        );
+        runtime.pending_join = Some(PendingJoin {
+            game_id: 7,
+            observe: false,
+            expires: Instant::now() + JOIN_TIMEOUT,
+            canceling: false,
+        });
+        assert!(!runtime.lobby.enabled);
+        assert_eq!(runtime.lobby.activate(CREATE, false), None);
+        assert_eq!(runtime.lobby.select_game(0), None);
+        assert_eq!(runtime.pending_game(), Some(7));
+        runtime.release_request();
+        assert_eq!(runtime.pending_game(), None);
+        assert!(runtime.lobby.enabled);
+        assert_eq!(
+            runtime.lobby.activate(CREATE, false),
+            Some(LanLobbyAction::Create { observe: false })
+        );
+    }
+
+    #[test]
+    fn native_rejection_reason_one_uses_observer_request_and_unknown_reason_has_no_modal() {
+        assert_eq!(denial_modal(1, false), Some("TXT_GAME_FULL"));
+        assert_eq!(denial_modal(1, true), Some("TXT_OBSERVER_FULL"));
+        assert_eq!(denial_modal(4, false), None);
+        assert_eq!(denial_modal(7, false), Some("TXT_SERIAL_DUP"));
+        assert_eq!(denial_modal(9, false), Some("TXT_JOINBAN"));
+    }
+
+    /// With the game's string table loaded, VERA's own refusal still shows
+    /// its sentence, not the table's MISSING:'…', and the game's labels keep
+    /// the table's text.
+    #[test]
+    fn vera_refusal_shows_its_sentence_beside_the_string_table() {
+        let csf = crate::assets::csf_file::test_csf(&[("TXT_REQUEST_DENIED", "Request denied")]);
+        assert_eq!(
+            crate::i18n::label(Some(&csf), denial_modal(8, false).unwrap(), ""),
+            "VERA20k build or enabled gameplay features differ."
+        );
+        assert_eq!(
+            crate::i18n::label(Some(&csf), "TXT_REQUEST_DENIED", ""),
+            "Request denied"
+        );
+    }
+}

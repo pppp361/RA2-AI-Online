@@ -1,0 +1,876 @@
+//! Shared Keyboard Options dialog lifecycle, key capture, and input (`Layer::Menus`).
+//!
+//! Operates on disjoint platform, renderer, input, presentation, menu, and
+//! `KeyboardState` borrows and returns plain close/parent-rebuild requests for
+//! the host shell to execute.
+
+use crate::app::PlatformState;
+use crate::app::audio_runtime::AppAudioRuntime;
+use crate::app::config::Config;
+use crate::app::frontend::shell_layout::ShellLayout;
+use crate::app::input::hotkeys::{self, BindingAssignmentError, catalog::registered_commands};
+use crate::app::input::in_game_shell_layout;
+use crate::app::input::menus_state::MatchMenusState;
+use crate::app::input::state::MatchInputState;
+#[cfg(any(
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
+    target_os = "android"
+))]
+use crate::app::keyboard_shim::KeyEventExtModifierSupplement;
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::persistence::options_profile::RetailOptionsProfile;
+use crate::app::presentation::state::MatchPresentationState;
+use crate::app::process_assets::ProcessAssets;
+use crate::app::renderer_state::RendererState;
+use crate::app::state::PlatformWindow;
+use crate::app::strings::Strings;
+use crate::app::ui_modules::UiModules;
+use crate::app::ui_sound::{UiSounds, play_ui_sounds};
+use crate::rules::ruleset::RuleSet;
+use crate::ui::game_screen::GameScreen;
+use crate::ui::shell::keyboard::*;
+use crate::ui::shell::page::PageEvent;
+use crate::util::time::Instant;
+use vera20k_gui::{Prop, Value};
+use winit::event::{KeyEvent, MouseButton};
+use winit::keyboard::{Key, NamedKey};
+#[cfg(not(any(
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"),
+    target_os = "android"
+)))]
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+
+pub use hotkeys::key_name;
+
+/// Resolve the open Keyboard Options dialog's layout.
+pub fn layout(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    shell_layout: &ShellLayout,
+    dialog: Option<&KeyboardState>,
+    sim_runtime: &SimHost,
+    input: &MatchInputState,
+    presentation: &MatchPresentationState,
+    menus: &MatchMenusState,
+    rules: Option<&RuleSet>,
+    settings: &RetailOptionsProfile,
+) -> Option<KeyboardLayout> {
+    layout_and_pointer(
+        platform,
+        renderer,
+        screen,
+        shell_layout,
+        dialog,
+        sim_runtime,
+        input,
+        presentation,
+        menus,
+        rules,
+        settings,
+    )
+    .map(|(layout, _)| layout)
+}
+
+/// [`layout`] and the pointer in its pixel space: the active-game shell's in
+/// game, or the window's on the front end.
+fn layout_and_pointer(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    shell_layout: &ShellLayout,
+    dialog: Option<&KeyboardState>,
+    sim_runtime: &SimHost,
+    input: &MatchInputState,
+    presentation: &MatchPresentationState,
+    menus: &MatchMenusState,
+    rules: Option<&RuleSet>,
+    settings: &RetailOptionsProfile,
+) -> Option<(KeyboardLayout, (i32, i32))> {
+    let dialog = dialog?;
+    let (width, height, shell, pointer) = if dialog.parent == KeyboardParent::GameControls {
+        let shell = in_game_shell_layout::current_in_game_shell_layout(
+            platform,
+            renderer,
+            screen,
+            sim_runtime,
+            presentation,
+            menus,
+            rules,
+            settings,
+        )?;
+        (
+            shell.width,
+            shell.height,
+            Some((shell.layout, shell.button_size)),
+            in_game_shell_layout::in_game_shell_cursor(
+                platform,
+                renderer,
+                screen,
+                input,
+                presentation,
+                settings,
+            ),
+        )
+    } else {
+        let (x, y) = input.cursor_position();
+        (
+            renderer.render_width(screen) as i32,
+            renderer.render_height(screen) as i32,
+            None,
+            (x.round() as i32, y.round() as i32),
+        )
+    };
+    Some((
+        crate::app::frontend::shell_layout::keyboard_layout(
+            &renderer.gpu,
+            width,
+            height,
+            shell,
+            shell_layout.wide(),
+        ),
+        pointer,
+    ))
+}
+
+/// Synchronize Keyboard Options nodes before painting.
+pub fn sync(
+    platform: &PlatformState,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    shell_layout: &ShellLayout,
+    dialog: &mut Option<KeyboardState>,
+    sim_runtime: &SimHost,
+    input: &MatchInputState,
+    presentation: &MatchPresentationState,
+    menus: &MatchMenusState,
+    rules: Option<&RuleSet>,
+    strings: &Strings,
+    settings: &RetailOptionsProfile,
+) -> Option<KeyboardLayout> {
+    let layout = layout(
+        platform,
+        renderer,
+        screen,
+        shell_layout,
+        dialog.as_ref(),
+        sim_runtime,
+        input,
+        presentation,
+        menus,
+        rules,
+        settings,
+    )?;
+    let dialog_ref = dialog.as_ref()?;
+    let catalog = registered_commands();
+    let bindings = input.hotkey_bindings();
+    let selected = dialog_ref
+        .selected()
+        .and_then(|row| dialog_ref.rows.get(row).copied());
+    let shortcut = selected
+        .and_then(|row| catalog.get(dialog_ref.commands[row].command_index))
+        .map(|metadata| {
+            bindings
+                .first_key(metadata.command)
+                .map(key_name)
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let owner = bindings
+        .command_at(dialog_ref.captured)
+        .filter(|_| dialog_ref.current_owner_visible)
+        .and_then(|owner| {
+            dialog_ref.commands.iter().position(|row| {
+                catalog
+                    .get(row.command_index)
+                    .is_some_and(|metadata| metadata.command == owner)
+            })
+        });
+    let capture = key_name(dialog_ref.captured);
+    let error = dialog_ref.error.map(|key| strings.label(key, key));
+    let dialog_mut = dialog.as_mut()?;
+    let rows = Value::Rect(layout.category_rows(dialog_mut.categories.len()));
+    dialog_mut.ui.set_scale(layout.scale);
+    let KeyboardState {
+        ui,
+        commands,
+        categories,
+        category,
+        title,
+        ..
+    } = dialog_mut;
+    super::dialog_page::sync_dialog(
+        ui,
+        KEYBOARD_PAGE.dialog,
+        || vera20k_gui::NodeSpec::new(vera20k_gui::NodeKind::Dialog),
+        |id| layout.rect(id),
+        |gui, root| {
+            use crate::ui::shell::page::{set, set_text};
+            let heading = crate::ui::shell::in_game_shell::TITLE;
+            set_text(gui, root, heading, Prop::Text, title.text());
+            let face = KeyboardControl::Category.id();
+            set(gui, root, face, Prop::PopupRect, rows);
+            let name = categories.get(*category).map_or("", String::as_str);
+            set_text(gui, root, face, Prop::Text, name);
+            let description = selected.map_or("", |row| commands[row].description.as_str());
+            set_text(gui, root, DESCRIPTION_TEXT, Prop::Text, description);
+            let id = KeyboardControl::CurrentShortcut.id();
+            set_text(gui, root, id, Prop::Text, &shortcut);
+            let name = owner.map_or("", |row| commands[row].name.as_str());
+            set_text(
+                gui,
+                root,
+                KeyboardControl::CurrentOwner.id(),
+                Prop::Text,
+                name,
+            );
+            set_text(gui, root, CAPTURE_TEXT, Prop::Text, &capture);
+            let error = error.as_deref().unwrap_or("");
+            set_text(gui, root, KeyboardControl::Error.id(), Prop::Text, error);
+        },
+    );
+    Some(layout)
+}
+
+fn localized(strings: &Strings, key: &str, parameter: Option<u8>) -> String {
+    let text = strings.label(key, key);
+    match parameter {
+        Some(value) => text
+            .replace("%2d", &format!("{value:2}"))
+            .replace("%d", &value.to_string()),
+        None => text,
+    }
+}
+
+/// Populate and install a fresh Keyboard Options dialog state for `parent`.
+/// When opening from `KeyboardParent::GameControls`, the host shell must enter
+/// `InGameMenuState::Keyboard` first.
+pub fn install(
+    window: &PlatformWindow,
+    dialog: &mut Option<KeyboardState>,
+    rules: Option<&RuleSet>,
+    strings: &Strings,
+    parent: KeyboardParent,
+) {
+    let sw_sidebar_globals = rules
+        .filter(|rules| rules.phobos())
+        .map(|rules| rules.sw_sidebar);
+    let ares = rules.is_some_and(RuleSet::ares);
+    let commands = registered_commands()
+        .iter()
+        .enumerate()
+        .filter(|(_, metadata)| ares || !hotkeys::catalog::is_ares_command(metadata.command))
+        .filter(|(_, metadata)| {
+            sw_sidebar_globals.is_none_or(|globals| match metadata.command {
+                hotkeys::HotkeyCommand::FireTacticalSw(_) => globals.keys_enabled,
+                hotkeys::HotkeyCommand::ToggleSwSidebar => globals.toggle_key_enabled,
+                _ => true,
+            })
+        })
+        .map(|(index, metadata)| KeyboardCommandRow {
+            command_index: index,
+            name: localized(strings, metadata.name_key, metadata.parameter),
+            category: localized(strings, metadata.category_key, None),
+            description: localized(strings, metadata.description_key, metadata.parameter),
+        })
+        .collect();
+    *dialog = Some(KeyboardState::new(
+        parent,
+        commands,
+        vec![localized(
+            strings,
+            hotkeys::catalog::VERA_CATEGORY_KEY,
+            None,
+        )],
+    ));
+    refresh_title(dialog, strings);
+    window.request_redraw();
+}
+
+/// Resolve the open page's heading into its static after opening or language changes.
+pub fn refresh_title(dialog: &mut Option<KeyboardState>, strings: &Strings) {
+    let text = strings.label(KEYBOARD_PAGE.title_key, "Keyboard Options");
+    if let Some(dialog) = dialog.as_mut() {
+        dialog.title.set_text(&text, Instant::now());
+    }
+}
+
+fn reload(
+    config: &Config,
+    input: &mut MatchInputState,
+    ui_modules: &mut Option<UiModules>,
+    process_assets: &ProcessAssets,
+    reset: bool,
+) {
+    let Some(config) = config.game_config() else {
+        return;
+    };
+    let archive = process_assets
+        .manager()
+        .and_then(|a| a.get_archive_ref("KEYBOARDMD.INI"));
+    *input.hotkey_bindings_mut() = if reset {
+        crate::app::persistence::keyboard::reset(config.paths.settings_dir(), archive)
+    } else {
+        crate::app::persistence::keyboard::reload(config.paths.settings_dir(), archive)
+    };
+    crate::app::ui_modules::rebind_game_keys(ui_modules, input);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardExit {
+    Back,
+    Cancel,
+    PumpTerminated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindingExit {
+    Save,
+    Reload,
+    Retain,
+}
+
+impl KeyboardExit {
+    fn binding_action(self) -> BindingExit {
+        match self {
+            Self::Back => BindingExit::Save,
+            Self::Cancel => BindingExit::Reload,
+            Self::PumpTerminated => BindingExit::Retain,
+        }
+    }
+
+    fn recreate_parent(self, parent: KeyboardParent) -> bool {
+        self != Self::PumpTerminated || parent == KeyboardParent::Launcher
+    }
+}
+
+/// Close transition requested by the Keyboard Options dialog for the host shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyboardCloseRequest {
+    /// Slide the front-end dialog out before committing `KeyboardExit`.
+    SlideOutLauncher(KeyboardExit),
+    /// Commit `KeyboardExit` immediately (in-game menu or terminal teardown).
+    CommitImmediate(KeyboardExit),
+}
+
+/// Decide whether closing `dialog` with `exit` slides out the front-end page
+/// or commits immediately.
+pub fn plan_close(dialog: Option<&KeyboardState>, exit: KeyboardExit) -> KeyboardCloseRequest {
+    let launcher = dialog.is_some_and(|dialog| dialog.parent == KeyboardParent::Launcher);
+    if launcher && exit != KeyboardExit::PumpTerminated {
+        KeyboardCloseRequest::SlideOutLauncher(exit)
+    } else {
+        KeyboardCloseRequest::CommitImmediate(exit)
+    }
+}
+
+/// Finalize closing the Keyboard Options dialog: save or reload bindings,
+/// rebind UI module hotkeys, and return which parent menu (if any) the host
+/// should rebuild.
+pub fn commit_close(
+    window: &PlatformWindow,
+    config: &Config,
+    dialog: &mut Option<KeyboardState>,
+    input: &mut MatchInputState,
+    ui_modules: &mut Option<UiModules>,
+    process_assets: &ProcessAssets,
+    exit: KeyboardExit,
+) -> Option<KeyboardParent> {
+    let dialog = dialog.take()?;
+    if exit.binding_action() == BindingExit::Save {
+        if let Some(config) = config.game_config()
+            && let Err(error) = crate::app::persistence::keyboard::save(
+                config.paths.settings_dir(),
+                input.hotkey_bindings(),
+            )
+        {
+            log::warn!("Could not save VERA.INI keyboard settings: {error}");
+        }
+    } else if exit.binding_action() == BindingExit::Reload {
+        reload(config, input, ui_modules, process_assets, false);
+    }
+    if !exit.recreate_parent(dialog.parent) {
+        return None;
+    }
+    window.request_redraw();
+    Some(dialog.parent)
+}
+
+fn activate(
+    config: &Config,
+    dialog: &mut Option<KeyboardState>,
+    input: &mut MatchInputState,
+    ui_modules: &mut Option<UiModules>,
+    process_assets: &ProcessAssets,
+    id: KeyboardButton,
+) -> Option<KeyboardCloseRequest> {
+    match id {
+        KeyboardButton::Back => Some(plan_close(dialog.as_ref(), KeyboardExit::Back)),
+        KeyboardButton::ResetAll => {
+            reload(config, input, ui_modules, process_assets, true);
+            if let Some(dialog) = dialog.as_mut() {
+                dialog.reset_categories();
+            }
+            None
+        }
+        KeyboardButton::Assign => {
+            let Some(dialog) = dialog.as_mut() else {
+                return None;
+            };
+            let Some(command) = dialog
+                .selected_command()
+                .map(|r| registered_commands()[r.command_index].command)
+            else {
+                return None;
+            };
+            let result = input.hotkey_bindings_mut().assign(command, dialog.captured);
+            dialog.error = result.err().map(|error| match error {
+                BindingAssignmentError::CannotMap => "Error:CannotMap",
+                BindingAssignmentError::CannotRemap => "Error:CannotRemap",
+            });
+            dialog.captured = 0;
+            dialog.current_owner_visible = false;
+            crate::app::ui_modules::rebind_game_keys(ui_modules, input);
+            None
+        }
+    }
+}
+
+fn apply(
+    config: &Config,
+    dialog: &mut Option<KeyboardState>,
+    input: &mut MatchInputState,
+    ui_modules: &mut Option<UiModules>,
+    rules: Option<&RuleSet>,
+    process_assets: &ProcessAssets,
+    audio: &mut AppAudioRuntime,
+    events: Vec<PageEvent>,
+) -> Option<KeyboardCloseRequest> {
+    let mut sounds = UiSounds::default();
+    let events = super::dialog_page::take_cues(&mut sounds, events);
+    play_ui_sounds(rules, process_assets.audio_catalog(), &mut audio.sfx_player, sounds);
+    let mut close = None;
+    for event in events {
+        match event {
+            PageEvent::Activated(CANCEL) => {
+                close = Some(plan_close(dialog.as_ref(), KeyboardExit::Cancel));
+            }
+            PageEvent::Activated(id) => {
+                if let Some(KeyboardControl::Button(button)) = KeyboardControl::from_id(id)
+                    && let Some(req) =
+                        activate(config, dialog, input, ui_modules, process_assets, button)
+                {
+                    close = Some(req);
+                }
+            }
+            PageEvent::Selected(_, row) => {
+                if let Some(dialog) = dialog.as_mut() {
+                    dialog.select_command(row as usize);
+                }
+            }
+            PageEvent::Picked(_, row) => {
+                if let Some(dialog) = dialog.as_mut() {
+                    dialog.select_category(row.max(0) as usize);
+                }
+            }
+            _ => {}
+        }
+    }
+    close
+}
+
+/// Poll the captured list scroll-repeat gesture and return its next wake deadline.
+pub fn poll_scroll_repeat(
+    window: &PlatformWindow,
+    dialog: &mut Option<KeyboardState>,
+) -> Option<Instant> {
+    let dialog = dialog.as_mut()?;
+    dialog.ui.poll_then(|| window.request_redraw())
+}
+
+fn pointer(
+    platform: &PlatformState,
+    config: &Config,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    shell_layout: &ShellLayout,
+    dialog: &mut Option<KeyboardState>,
+    sim_runtime: &SimHost,
+    input: &mut MatchInputState,
+    presentation: &MatchPresentationState,
+    menus: &MatchMenusState,
+    ui_modules: &mut Option<UiModules>,
+    rules: Option<&RuleSet>,
+    process_assets: &ProcessAssets,
+    audio: &mut AppAudioRuntime,
+    settings: &RetailOptionsProfile,
+    down: Option<bool>,
+) -> Option<KeyboardCloseRequest> {
+    let (layout, (x, y)) = layout_and_pointer(
+        platform,
+        renderer,
+        screen,
+        shell_layout,
+        dialog.as_ref(),
+        sim_runtime,
+        input,
+        presentation,
+        menus,
+        rules,
+        settings,
+    )?;
+    platform.window.request_redraw();
+    let dialog_mut = dialog.as_mut()?;
+    let rows = Value::Rect(layout.category_rows(dialog_mut.categories.len()));
+    dialog_mut.ui.set_scale(layout.scale);
+    let events = super::dialog_page::route(
+        &mut dialog_mut.ui,
+        KEYBOARD_PAGE.dialog,
+        || vera20k_gui::NodeSpec::new(vera20k_gui::NodeKind::Dialog),
+        |id| layout.rect(id),
+        |gui, root| {
+            let category = KeyboardControl::Category.id();
+            crate::ui::shell::page::set(gui, root, category, Prop::PopupRect, rows)
+        },
+        super::dialog_page::event_at(x, y, down),
+    );
+    apply(
+        config,
+        dialog,
+        input,
+        ui_modules,
+        rules,
+        process_assets,
+        audio,
+        events,
+    )
+}
+
+pub fn cursor_moved(
+    platform: &PlatformState,
+    config: &Config,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    shell_layout: &ShellLayout,
+    dialog: &mut Option<KeyboardState>,
+    sim_runtime: &SimHost,
+    input: &mut MatchInputState,
+    presentation: &MatchPresentationState,
+    menus: &MatchMenusState,
+    ui_modules: &mut Option<UiModules>,
+    rules: Option<&RuleSet>,
+    process_assets: &ProcessAssets,
+    audio: &mut AppAudioRuntime,
+    settings: &RetailOptionsProfile,
+) -> Option<KeyboardCloseRequest> {
+    pointer(
+        platform,
+        config,
+        renderer,
+        screen,
+        shell_layout,
+        dialog,
+        sim_runtime,
+        input,
+        presentation,
+        menus,
+        ui_modules,
+        rules,
+        process_assets,
+        audio,
+        settings,
+        None,
+    )
+}
+
+pub fn mouse(
+    platform: &PlatformState,
+    config: &Config,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    shell_layout: &ShellLayout,
+    dialog: &mut Option<KeyboardState>,
+    sim_runtime: &SimHost,
+    input: &mut MatchInputState,
+    presentation: &MatchPresentationState,
+    menus: &MatchMenusState,
+    ui_modules: &mut Option<UiModules>,
+    rules: Option<&RuleSet>,
+    process_assets: &ProcessAssets,
+    audio: &mut AppAudioRuntime,
+    settings: &RetailOptionsProfile,
+    button: MouseButton,
+    pressed: bool,
+) -> Option<KeyboardCloseRequest> {
+    if button == MouseButton::Left {
+        pointer(
+            platform,
+            config,
+            renderer,
+            screen,
+            shell_layout,
+            dialog,
+            sim_runtime,
+            input,
+            presentation,
+            menus,
+            ui_modules,
+            rules,
+            process_assets,
+            audio,
+            settings,
+            Some(pressed),
+        )
+    } else {
+        None
+    }
+}
+
+pub fn wheel(
+    platform: &PlatformState,
+    config: &Config,
+    renderer: &RendererState,
+    screen: &GameScreen,
+    shell_layout: &ShellLayout,
+    dialog: &mut Option<KeyboardState>,
+    sim_runtime: &SimHost,
+    input: &mut MatchInputState,
+    presentation: &MatchPresentationState,
+    menus: &MatchMenusState,
+    ui_modules: &mut Option<UiModules>,
+    rules: Option<&RuleSet>,
+    process_assets: &ProcessAssets,
+    audio: &mut AppAudioRuntime,
+    settings: &RetailOptionsProfile,
+    lines: f32,
+) -> Option<KeyboardCloseRequest> {
+    let (layout, (x, y)) = layout_and_pointer(
+        platform,
+        renderer,
+        screen,
+        shell_layout,
+        dialog.as_ref(),
+        sim_runtime,
+        input,
+        presentation,
+        menus,
+        rules,
+        settings,
+    )?;
+    let dialog_mut = dialog.as_mut()?;
+    let lines = match dialog_mut.category_open() {
+        true => lines.signum() as i32,
+        false => (lines * 3.0) as i32,
+    };
+    dialog_mut.ui.set_scale(layout.scale);
+    dialog_mut
+        .ui
+        .on_input(vera20k_gui::InputEvent::Wheel { lines, x, y });
+    let events = dialog_mut.ui.drain_events();
+    let events = crate::ui::shell::page::page_events(dialog_mut.ui.gui(), events);
+    apply(
+        config,
+        dialog,
+        input,
+        ui_modules,
+        rules,
+        process_assets,
+        audio,
+        events,
+    )
+}
+
+pub fn key(
+    platform: &PlatformState,
+    config: &Config,
+    dialog: &mut Option<KeyboardState>,
+    input: &mut MatchInputState,
+    ui_modules: &mut Option<UiModules>,
+    rules: Option<&RuleSet>,
+    process_assets: &ProcessAssets,
+    audio: &mut AppAudioRuntime,
+    event: &KeyEvent,
+) -> Option<KeyboardCloseRequest> {
+    let dialog_mut = dialog.as_mut()?;
+    let code = match event.physical_key {
+        winit::keyboard::PhysicalKey::Code(code) => Some(code),
+        _ => None,
+    };
+    let gui_key = code.and_then(|code| crate::ui::shell::controller::gui_key(code, false));
+    if event.state.is_pressed()
+        && let Some(key) = gui_key
+    {
+        let open = dialog_mut.category_open();
+        let consumed = if open {
+            let now = dialog_mut.ui.now();
+            dialog_mut.ui.gui_mut().key_popup(key, now);
+            true
+        } else {
+            dialog_mut.ui.on_input(vera20k_gui::InputEvent::Key(key))
+        };
+        let mut events = dialog_mut.ui.drain_events();
+        events.extend(dialog_mut.ui.gui_mut().drain_events());
+        let events = crate::ui::shell::page::page_events(dialog_mut.ui.gui(), events);
+        let close = apply(
+            config,
+            dialog,
+            input,
+            ui_modules,
+            rules,
+            process_assets,
+            audio,
+            events,
+        );
+        if close.is_some() || consumed {
+            return close;
+        }
+    } else if dialog_mut.category_open() {
+        return None;
+    }
+    let dialog_mut = dialog.as_mut()?;
+    if !dialog_mut.capture_focused() {
+        return None;
+    }
+    let unmodified = event.key_without_modifiers();
+    let logical = hotkeys::binding_logical_key(&event.logical_key, &unmodified, event.location);
+    let vk = hotkeys::logical_virtual_key(logical, event.location)?;
+    let extended = event.location != winit::keyboard::KeyLocation::Numpad
+        && matches!(
+            event.logical_key,
+            Key::Named(
+                NamedKey::ArrowLeft
+                    | NamedKey::ArrowRight
+                    | NamedKey::ArrowUp
+                    | NamedKey::ArrowDown
+                    | NamedKey::Home
+                    | NamedKey::End
+                    | NamedKey::PageUp
+                    | NamedKey::PageDown
+                    | NamedKey::Insert
+            )
+        );
+    if let Some(captured) = capture_key(
+        dialog_mut.captured,
+        vk,
+        hotkeys::modifier_bits(platform.modifiers.live()),
+        event.state.is_pressed(),
+        extended,
+    ) {
+        dialog_mut.captured = captured;
+        dialog_mut.current_owner_visible = true;
+        dialog_mut.error = None;
+    }
+    None
+}
+
+fn capture_key(before: u16, vk: u16, modifiers: u16, pressed: bool, extended: bool) -> Option<u16> {
+    let modifier = match vk {
+        16 => Some(0x100),
+        17 => Some(0x200),
+        18 => Some(0x400),
+        _ => None,
+    };
+    if let Some(bit) = modifier {
+        return if pressed {
+            Some(modifiers | bit)
+        } else if before & 0xff == 0 {
+            Some(modifiers & !bit)
+        } else {
+            None
+        };
+    }
+    if !pressed {
+        return None;
+    }
+    if matches!(vk, 8 | 9 | 13 | 27 | 32 | 46) || extended {
+        Some(0)
+    } else {
+        Some(vk | modifiers)
+    }
+}
+
+#[cfg(all(test, tests_app_menus))]
+mod tests {
+    use super::*;
+    #[cfg(not(windows))]
+    #[test]
+    fn a3_punctuation_capture_assignment_and_reload_use_the_same_virtual_key() {
+        use winit::keyboard::{KeyLocation, ModifiersState};
+        for (plain, shifted, vk) in [
+            (";", ":", 0xba),
+            ("=", "+", 0xbb),
+            (",", "<", 0xbc),
+            ("-", "_", 0xbd),
+            (".", ">", 0xbe),
+            ("/", "?", 0xbf),
+            ("`", "~", 0xc0),
+            ("[", "{", 0xdb),
+            ("\\", "|", 0xdc),
+            ("]", "}", 0xdd),
+            ("'", "\"", 0xde),
+        ] {
+            let raw = Key::Character(shifted.into());
+            let unmodified = Key::Character(plain.into());
+            let key = hotkeys::binding_logical_key(&raw, &unmodified, KeyLocation::Standard);
+            let mapped = hotkeys::logical_virtual_key(key, KeyLocation::Standard).unwrap();
+            assert_eq!(mapped, vk);
+            let captured = capture_key(0, mapped, 0x100, true, false).unwrap();
+            assert_eq!(capture_key(captured, mapped, 0x100, false, false), None);
+            assert_eq!(key_name(captured), format!("Shift+{plain}"));
+            let mut bindings = hotkeys::HotkeyBindings::default();
+            bindings
+                .assign(hotkeys::HotkeyCommand::StopObject, captured)
+                .unwrap();
+            let encoded = bindings.to_ini_string();
+            let restored = hotkeys::HotkeyBindings::reload_from_ini_bytes(Some(encoded.as_bytes()));
+            assert_eq!(
+                restored.resolve_event(key, KeyLocation::Standard, ModifiersState::SHIFT),
+                hotkeys::HotkeyResolution::Command(hotkeys::HotkeyCommand::StopObject)
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_child_exit_preserves_binding_io_distinction_and_parent_final_write() {
+        assert_eq!(KeyboardExit::Back.binding_action(), BindingExit::Save);
+        assert_eq!(KeyboardExit::Cancel.binding_action(), BindingExit::Reload);
+        assert_eq!(
+            KeyboardExit::PumpTerminated.binding_action(),
+            BindingExit::Retain
+        );
+        for parent in [KeyboardParent::Launcher, KeyboardParent::GameControls] {
+            assert!(KeyboardExit::Back.recreate_parent(parent));
+            assert!(KeyboardExit::Cancel.recreate_parent(parent));
+        }
+        assert!(KeyboardExit::PumpTerminated.recreate_parent(KeyboardParent::Launcher));
+        assert!(!KeyboardExit::PumpTerminated.recreate_parent(KeyboardParent::GameControls));
+    }
+
+    #[test]
+    fn field_state_matches_scoped_windows_control_probe_and_native_ext_rejection() {
+        let fixture: serde_json::Value = serde_json::from_str(crate::test_fixture::text(
+            "tools/storage_oracle/keyboard_key_names.json",
+        ))
+        .unwrap();
+        let cases = fixture["capture"].as_array().unwrap();
+        assert_eq!(cases.len(), 13);
+        for case in cases {
+            let before = case["before"].as_u64().unwrap() as u16;
+            let vk = case["vk"].as_u64().unwrap() as u16;
+            let extended = case["extended"].as_bool().unwrap();
+            let native_to_game = |raw: u16| if raw & 0x800 != 0 { 0 } else { raw };
+            let down = capture_key(before, vk, 0, true, extended).unwrap_or(before);
+            let up = capture_key(down, vk, 0, false, extended).unwrap_or(down);
+            assert_eq!(
+                down,
+                native_to_game(case["down"].as_u64().unwrap() as u16),
+                "down VK{vk}"
+            );
+            assert_eq!(
+                up,
+                native_to_game(case["up"].as_u64().unwrap() as u16),
+                "up VK{vk}"
+            );
+        }
+    }
+}

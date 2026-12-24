@@ -1,0 +1,1168 @@
+use super::*;
+use crate::rules::ini_parser::IniFile;
+use crate::sim::house_state::HouseState;
+use crate::sim::power_system::PowerState;
+use crate::sim::world::install_session_admission;
+use serde_json::Value;
+
+fn oracle() -> &'static Value {
+    crate::test_fixture::json("tools/ai_base_building_oracle.json")
+}
+
+fn int(value: &Value) -> i64 {
+    value.as_i64().unwrap()
+}
+
+#[test]
+fn suggest_new_object_matches_original_raw_factory_dispatch_table() {
+    let corpus: Value = serde_json::from_str(crate::test_fixture::text(
+        "tools/spatial_oracle/trigger_no_factories_events.json",
+    ))
+    .unwrap();
+    let dispatch = &corpus["factory"]["suggest_dispatch"];
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[BuildingTypes]\n0=B\n[VehicleTypes]\n0=U\n[InfantryTypes]\n0=I\n[AircraftTypes]\n0=A\n[B]\n[U]\n[I]\n[A]\n",
+    )).unwrap();
+    let mut sim = Simulation::with_seed(31);
+    let owner = sim.interner.intern("AI");
+    let mut house = HouseState::new(owner, 0, None, false, 1000, 10);
+    house.ai_production_mut().set_for_test(0, 0, true);
+    for kind in [
+        UnitChoiceKind::Unit,
+        UnitChoiceKind::Infantry,
+        UnitChoiceKind::Aircraft,
+    ] {
+        house.ai_unit_choices_mut().set(kind, 0);
+    }
+    sim.houses.register(house);
+    // Original jump targets load the existing four House choices. The saved
+    // byte table establishes aliases; this is control-flow/data evidence,
+    // not an execution of a complete native production queue.
+    for row in corpus["factory"]["rtti_name_table"].as_array().unwrap() {
+        let rtti = int(&row["value"]) as i32;
+        let entry = dispatch["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|alias| int(&alias["rtti"]) == i64::from(rtti))
+            .map_or(int(&dispatch["default_entry"]), |alias| {
+                int(&alias["entry"])
+            });
+        let expected = match entry {
+            0x4fbddc => Some("B"),
+            0x4fbdaf => Some("U"),
+            0x4fbdc6 => Some("I"),
+            0x4fbd99 => Some("A"),
+            0x4fbdf3 => None,
+            _ => panic!("unreviewed native jump target {entry:x}"),
+        };
+        assert_eq!(
+            suggest_new_object(&sim.houses, &rules, owner, rtti, false)
+                .map(|object| object.id.as_str()),
+            expected,
+            "{row}"
+        );
+    }
+}
+
+/// The oracle's BuildingTypes, in its array order, then the economy's lists
+/// and the walls' types (the oracle's 13 and 14).
+fn rules(advanced_prerequisite: &str) -> RuleSet {
+    let text = format!(
+        "[General]\nWallTower=WALLTOWER\nGDIPowerPlant=GPOWER\nNodRegularPower=NPOWER\n\
+         NodAdvancedPower=NAPOWER\nThirdPowerPlant=TPOWER\nAIAlternateProductionCreditCutoff=2000\n\
+         AIPickWallDefensePercent=30,50,70\n\
+         [AI]\nBuildConst=YARD\nBuildBarracks=BARRA,BARRB\nBuildWeapons=WEAPA,WEAPB\n\
+         ConcreteWalls=WALL\n\
+         [InfantryTypes]\n[VehicleTypes]\n[AircraftTypes]\n\
+         [BuildingTypes]\n0=GPOWER\n1=NPOWER\n2=NAPOWER\n3=TPOWER\n4=YARD\n5=DRAINER\n\
+         6=WALLTOWER\n7=DOCK\n8=PLAIN\n9=BARRA\n10=BARRB\n11=WEAPA\n12=WEAPB\n\
+         13=WALL\n14=GUARDED\n\
+         [GPOWER]\nPower=100\n[NPOWER]\nPower=100\n[NAPOWER]\nPower=200\n{advanced_prerequisite}\n\
+         [TPOWER]\nPower=100\n[YARD]\nConstructionYard=yes\nPower=-50\n[DRAINER]\nPower=-50\n\
+         [WALLTOWER]\n[DOCK]\nNaval=yes\n[PLAIN]\n[BARRA]\n[BARRB]\n[WEAPA]\n[WEAPB]\n\
+         [WALL]\nWall=yes\n[GUARDED]\nStrength=500\nProtectWithWall=yes\n"
+    );
+    RuleSet::from_ini_with_fixed_art_for_test(
+        &crate::sim::arena_fixture::clear_ground_ini(&text),
+        &IniFile::from_str("[GUARDED]\nFoundation=2x2\n"),
+    )
+    .unwrap()
+}
+
+fn computer_house(game_mode_nonzero: bool) -> (Simulation, InternedId) {
+    let mut sim = Simulation::new();
+    sim.session.set_game_mode(
+        crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(game_mode_nonzero),
+    );
+    let owner = sim.interner.intern("AIHouse");
+    let country = sim.interner.intern("Americans");
+    sim.houses
+        .register(HouseState::new(owner, 0, Some(country), false, 10_000, 10));
+    (sim, owner)
+}
+
+#[test]
+fn managed_ai_base_controls_reservation_and_production_together() {
+    use crate::sim::scenario_session::ScenarioGameMode;
+
+    let campaign = ScenarioGameMode::from_game_mode(0);
+    let skirmish = ScenarioGameMode::from_game_mode(5);
+    let campaign_rules = campaign.stock_rule_policy(None);
+    let rules = rules("");
+    let building = rules.object("PLAIN").unwrap();
+    for (mode, policy, site_admitted, production_mode) in [
+        (campaign, campaign_rules, true, 0),
+        (skirmish, skirmish.stock_rule_policy(None), false, 2),
+        (
+            campaign,
+            campaign_rules.with_uses_managed_ai_base(true),
+            false,
+            2,
+        ),
+        (campaign, campaign_rules.with_uses_ai_economy(true), true, 0),
+    ] {
+        let (mut sim, owner) = computer_house(false);
+        install_session_admission(&mut sim.session, &mut sim.mapgen_rng, mode, None, policy);
+        sim.houses
+            .get_mut(&owner)
+            .unwrap()
+            .economy_mut()
+            .set_credits_for_test(0);
+
+        assert_eq!(
+            reserved_near(
+                sim.playfield_bounds(),
+                sim.object_placement_scope_depth(),
+                &sim.substrate.occupancy,
+                &sim.substrate.raw_cell_occupation,
+                &sim.substrate.base_reservations,
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.terrain_objects,
+                &sim.session,
+                &sim.debug_tools,
+                &sim.houses,
+                sim.map.resolved_terrain.as_ref(),
+                sim.map.overlay_grid.as_ref(),
+                &rules,
+                owner,
+                building,
+                (20, 20)
+            ),
+            site_admitted,
+        );
+        economy_state_machine(
+            &sim.interner,
+            &sim.session,
+            &mut sim.scenario_rng,
+            &mut sim.houses,
+            &sim.power_states,
+            &rules,
+            owner,
+            true,
+        );
+        assert_eq!(sim.houses[&owner].ai_production().mode(), production_mode);
+    }
+}
+
+#[test]
+fn the_placement_retry_wait_matches_native() {
+    let oracle = oracle();
+    let mut general = rules("").general;
+    for row in oracle["placement_delay"].as_array().unwrap() {
+        general.placement_delay = f64::from_bits(row["minutes_bits"].as_u64().unwrap());
+        assert_eq!(
+            i64::from(general.placement_delay_frames()),
+            int(&row["frames"]),
+            "{row}"
+        );
+    }
+}
+
+const EXIT_RULES: &str = "[General]\nAIAlternateProductionCreditCutoff=2000\n\
+    MaximumBuildingPlacementFailures=2\n\
+    [InfantryTypes]\n[AircraftTypes]\n[VehicleTypes]\n0=TANK\n\
+    [BuildingTypes]\n0=YARD\n1=PLAIN\n\
+    [YARD]\nStrength=1000\nConstructionYard=yes\n\
+    [PLAIN]\nStrength=1000\n\
+    [TANK]\nStrength=300\nSpeed=5\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+    [Clear]\nBuildable=yes\n";
+
+/// A skirmish computer house with a yard at (12, 12) and one plan node, PLAIN
+/// at (16, 16) with its foundation reserved, inside the fixture's
+/// `In_Bounds` diamond; the finished PLAIN waits in limbo. Returns the yard
+/// and the product.
+fn exit_fixture() -> (Simulation, RuleSet, InternedId, u64, u64) {
+    let rules = RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str(EXIT_RULES),
+        &IniFile::from_str("[YARD]\nFoundation=2x2\n[PLAIN]\nFoundation=2x2\n"),
+    )
+    .unwrap();
+    let mut sim = Simulation::new();
+    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
+    let owner = sim.interner.intern("AIHouse");
+    let country = sim.interner.intern("Americans");
+    sim.houses
+        .register(HouseState::new(owner, 0, Some(country), false, 10_000, 10));
+    let yard = sim
+        .spawn_object("YARD", "AIHouse", 12, 12, 0, &rules)
+        .unwrap();
+    let plain = rules.building_type_index("PLAIN").unwrap();
+    let house = sim.houses.get_mut(&owner).unwrap();
+    house.base_plan_mut().set_nodes_for_test(vec![BasePlanNode {
+        type_or_control: plain,
+        packed_cell: pack_base_plan_cell(16, 16),
+        filled: false,
+        retry_count: 0,
+    }]);
+    for (x, y) in [(16, 16), (17, 16), (16, 17), (17, 17)] {
+        sim.substrate
+            .base_reservations
+            .reserve(sim.map.resolved_terrain.as_ref(), x, y, 0);
+    }
+    let product = sim
+        .construct_object_limbo_at_height(
+            "PLAIN",
+            "AIHouse",
+            0,
+            0,
+            0,
+            0,
+            &rules,
+            &mut crate::sim::world::FrameEffects::default(),
+        )
+        .unwrap();
+    (sim, rules, owner, yard, product)
+}
+
+fn node_state(sim: &Simulation, owner: InternedId) -> Vec<((i16, i16), i32)> {
+    sim.houses[&owner]
+        .base_plan()
+        .nodes()
+        .iter()
+        .map(|node| (unpack_base_plan_cell(node.packed_cell), node.retry_count))
+        .collect()
+}
+
+#[test]
+fn a_unit_of_the_house_on_the_site_makes_the_yard_try_later() {
+    let (mut sim, rules, owner, yard, product) = exit_fixture();
+    let tank = sim
+        .spawn_object("TANK", "AIHouse", 17, 17, 0, &rules)
+        .unwrap();
+
+    for count in 1..=2 {
+        let exit = exit_building(
+            &mut sim,
+            &rules,
+            yard,
+            product,
+            None,
+            &mut crate::sim::world::FrameEffects::default(),
+        );
+        assert_eq!(exit, BuildingExit::TryLater);
+        assert!(
+            sim.substrate
+                .entities
+                .get(product)
+                .unwrap()
+                .lifecycle
+                .in_limbo()
+        );
+        assert_eq!(node_state(&sim, owner), [((16, 16), count)]);
+    }
+    assert!(sim.substrate.entities.get(tank).is_some());
+    let mut retained = sim.clone();
+    install_session_admission(
+        &mut retained.session,
+        &mut retained.mapgen_rng,
+        crate::sim::scenario_session::ScenarioGameMode::Skirmish,
+        None,
+        sim.session
+            .rule_policy()
+            .with_ai_base(crate::rules::rule_policy::AiBasePolicy::RetainAuthoredNodes),
+    );
+    assert_eq!(
+        exit_building(
+            &mut retained,
+            &rules,
+            yard,
+            product,
+            None,
+            &mut crate::sim::world::FrameEffects::default(),
+        ),
+        BuildingExit::TryLater
+    );
+    assert_eq!(node_state(&retained, owner), [((16, 16), 3)]);
+
+    // The third failure passes MaximumBuildingPlacementFailures=2: the node
+    // goes.
+    let exit = exit_building(
+        &mut sim,
+        &rules,
+        yard,
+        product,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    );
+    assert_eq!(exit, BuildingExit::TryLater);
+    assert!(node_state(&sim, owner).is_empty());
+}
+
+#[test]
+fn a_human_yard_places_nothing() {
+    let (mut sim, rules, owner, yard, product) = exit_fixture();
+    sim.houses
+        .get_mut(&owner)
+        .unwrap()
+        .set_is_human_for_test(true);
+
+    let exit = exit_building(
+        &mut sim,
+        &rules,
+        yard,
+        product,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    );
+
+    assert_eq!(exit, BuildingExit::Failed);
+    assert!(
+        sim.substrate
+            .entities
+            .get(product)
+            .unwrap()
+            .lifecycle
+            .in_limbo()
+    );
+    assert_eq!(node_state(&sim, owner), [((16, 16), 0)]);
+}
+
+#[test]
+fn brutal_vera_relocates_a_reserved_building_site_outside_the_players_build_area() {
+    let (mut sim, rules, owner, yard, product) = exit_fixture();
+    let house = sim.houses.get_mut(&owner).unwrap();
+    house.set_difficulty_for_test(crate::sim::house_state::HouseDifficulty::Hard);
+    house.play_ai_profile(crate::rules::vera_ai::AiProfile::Vera, &rules, 0, 0);
+    house.set_base_center((12, 12));
+    house
+        .base_plan_mut()
+        .assign_site(0, pack_base_plan_cell(22, 22));
+    for x in 22..24 {
+        for y in 22..24 {
+            sim.substrate
+                .base_reservations
+                .reserve(sim.map.resolved_terrain.as_ref(), x, y, 0);
+        }
+    }
+    let before = sim.clone();
+    let building = rules.object("PLAIN").unwrap();
+    assert!(!before.player_build_area_admits(&rules, owner, building, (22, 22)));
+    assert_eq!(
+        exit_building(
+            &mut sim,
+            &rules,
+            yard,
+            product,
+            None,
+            &mut crate::sim::world::FrameEffects::default()
+        ),
+        BuildingExit::Placed
+    );
+    let pos = &sim.substrate.entities.get(product).unwrap().position;
+    assert!(before.player_build_area_admits(
+        &rules,
+        owner,
+        building,
+        (pos.rx() as i16, pos.ry() as i16)
+    ));
+}
+
+/// NPSE gives a naval producer its own vehicle choice: `0x4FBDAF -> 0xC2F130`
+/// reads `House+0x16130` while the producing building is `Naval=`, and
+/// `House+0x5650` otherwise. A stock game has no naval slot and keeps reading
+/// the war factory's pick. `DisableParallelAIQueues=no` is the NPatch key that
+/// turns the `npatch_switch` on for this fixture.
+#[test]
+fn a_naval_producer_reads_its_own_vehicle_choice() {
+    // `FactoryType::for_production_rtti`: 1 and 40 are the unit factory RTTIs.
+    let unit_type_rtti = 40;
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[BuildingTypes]\n0=B\n[VehicleTypes]\n0=U\n1=SHIP\n[General]\n\
+         DisableParallelAIQueues=no\n[U]\n[SHIP]\nNaval=yes\n",
+    ))
+    .unwrap();
+    assert!(
+        rules.npatch(),
+        "the fixture's NPatch key turns the switch on"
+    );
+    let mut sim = Simulation::with_seed(37);
+    let owner = sim.interner.intern("AI");
+    let mut house = HouseState::new(owner, 0, None, false, 1000, 10);
+    house.ai_unit_choices_mut().set(UnitChoiceKind::Unit, 0);
+    house
+        .ai_unit_choices_mut()
+        .set(UnitChoiceKind::NavalUnit, 1);
+    sim.houses.register(house);
+
+    assert_eq!(
+        suggest_new_object(&sim.houses, &rules, owner, unit_type_rtti, false)
+            .map(|object| object.id.as_str()),
+        Some("U"),
+        "a land producer keeps the land channel"
+    );
+    let naval = suggest_new_object(&sim.houses, &rules, owner, unit_type_rtti, true)
+        .map(|object| object.id.as_str());
+    assert_eq!(
+        naval,
+        Some("SHIP"),
+        "the NPatch game's naval producer reads its own channel"
+    );
+}
+
+/// Ares hook body `0x1001DDC0`: when no candidate passes CanBuild and the
+/// prerequisite filter (this house has no Construction Yard), the splice takes
+/// the country's first listed plant (`0x1001DEA2..0x1001DEC6`) without a draw.
+#[test]
+fn ares_power_plants_fall_back_to_the_first_candidate_without_a_draw() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[Countries]\n0=Greece\n[Greece]\nAI.PowerPlants=NAAPWR,NAPOWR\n\
+         [BuildingTypes]\n0=GAPOWR\n1=NAAPWR\n2=NAPOWR\n3=RADAR\n\
+         [GAPOWR]\n[NAAPWR]\n[NAPOWR]\n[RADAR]\nPower=-50\n\
+         [General]\nGDIPowerPlant=GAPOWR\n",
+    ))
+    .expect("country power plant rules");
+    let mut sim = Simulation::new();
+    let country = sim.interner.intern("Greece");
+    let owner = sim.interner.intern("AI");
+    sim.houses
+        .register(HouseState::new(owner, 0, Some(country), false, 10_000, 10));
+    sim.power_states
+        .map_mut_for_test()
+        .insert(owner, PowerState::default());
+    let before = sim.scenario_rng.logical_state();
+    let radar = rules.object("RADAR").expect("consumer type");
+    assert_eq!(
+        super::power_plant_to_splice(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.production,
+            &sim.session,
+            &sim.debug_tools,
+            &mut sim.scenario_rng,
+            &sim.houses,
+            &sim.power_states,
+            &sim.trigger_runtime,
+            &sim.ext_modules,
+            &rules,
+            owner,
+            radar
+        ),
+        rules.building_type_index("NAAPWR"),
+    );
+    assert_eq!(sim.scenario_rng.logical_state(), before, "no draw");
+}
+
+/// Rules with a yard and one war factory type, `extra` appended.
+fn war_factory_rules(extra: &str) -> RuleSet {
+    RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str(&format!(
+            "[AI]\nBuildConst=YARD\nBuildWeapons=WEAP\n\
+             [Countries]\n0=Americans\n[Americans]\nSide=Allied\n\
+             [InfantryTypes]\n[AircraftTypes]\n[VehicleTypes]\n\
+             [BuildingTypes]\n0=YARD\n1=WEAP\n\
+             [YARD]\nStrength=1000\nConstructionYard=yes\nOwner=Americans\n\
+             [WEAP]\nStrength=1000\nFactory=UnitType\nOwner=Americans\nTechLevel=1\n{extra}\n\
+             [Clear]\nBuildable=yes\n"
+        )),
+        &IniFile::from_str("[YARD]\nFoundation=2x2\n[WEAP]\nFoundation=2x2\n"),
+    )
+    .unwrap()
+}
+
+/// The war factory nodes in the plan of a Hard skirmish computer house that
+/// plays `profile` and holds `credits`, once it has chosen its next
+/// building: before, it has a yard and its plan's one node, a war factory,
+/// stands at (16, 16).
+fn war_factories_planned(
+    rules: &RuleSet,
+    profile: crate::rules::vera_ai::AiProfile,
+    credits: i32,
+) -> usize {
+    let mut sim = Simulation::new();
+    crate::sim::arena_fixture::flat_ground(&mut sim, rules);
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
+    let owner = sim.interner.intern("AIHouse");
+    let country = sim.interner.intern("Americans");
+    let mut house = HouseState::new(owner, 0, Some(country), false, credits, 10);
+    house.set_difficulty_for_test(crate::sim::house_state::HouseDifficulty::Hard);
+    house.play_ai_profile(profile, rules, 0, 0);
+    sim.houses.register(house);
+    sim.spawn_object("YARD", "AIHouse", 12, 12, 0, rules)
+        .unwrap();
+    sim.spawn_object("WEAP", "AIHouse", 16, 16, 0, rules)
+        .unwrap();
+    let weap = rules.building_type_index("WEAP").unwrap();
+    sim.houses
+        .get_mut(&owner)
+        .unwrap()
+        .base_plan_mut()
+        .set_nodes_for_test(vec![BasePlanNode {
+            type_or_control: weap,
+            packed_cell: pack_base_plan_cell(16, 16),
+            filled: true,
+            retry_count: 0,
+        }]);
+    choose_building(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        sim.object_placement_scope_depth(),
+        &sim.substrate,
+        &sim.interner,
+        &sim.type_tech_levels,
+        &sim.production,
+        &sim.terrain_objects,
+        &sim.session,
+        &sim.debug_tools,
+        &mut sim.scenario_rng,
+        &mut sim.houses,
+        sim.map.zone_grid.as_ref(),
+        sim.map.path_grid.as_deref(),
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        &sim.power_states,
+        &sim.trigger_runtime,
+        &sim.ext_modules,
+        rules,
+        owner,
+        None,
+    );
+    sim.houses[&owner]
+        .base_plan()
+        .nodes()
+        .iter()
+        .filter(|node| node.type_or_control == weap)
+        .count()
+}
+
+/// VERA improvement: a VERA AI house that holds `ExtraFactoryCredits=` plans
+/// a second war factory once its first stands; with a credit less, or as
+/// Original AI, it plans none.
+#[test]
+fn a_vera_ai_house_with_money_to_spare_plans_another_war_factory() {
+    use crate::rules::vera_ai::AiProfile;
+    let rules = war_factory_rules("");
+    let ai = rules.ai_rules(AiProfile::Vera);
+    assert!(ai.vera_war_factory_counts().unwrap()[0] > 1);
+    let credits = ai.vera_extra_factory_credits().unwrap()[0];
+    assert_eq!(war_factories_planned(&rules, AiProfile::Vera, credits), 2);
+    assert_eq!(
+        war_factories_planned(&rules, AiProfile::Vera, credits - 1),
+        1
+    );
+    assert_eq!(
+        war_factories_planned(&rules, AiProfile::Original, credits),
+        1
+    );
+}
+
+/// VERA improvement: VERA AI plans its extra war factory after the war
+/// factories its plan holds, even where a node before them is still open,
+/// so one that finds no site is known as the extra one and moves to the end
+/// of the plan instead of holding up the base.
+#[test]
+fn a_vera_ai_house_plans_its_extra_war_factory_after_the_ones_it_has() {
+    use crate::rules::vera_ai::AiProfile;
+    let rules = war_factory_rules("");
+    let yard = rules.building_type_index("YARD").unwrap();
+    let weap = rules.building_type_index("WEAP").unwrap();
+    let credits = rules
+        .ai_rules(AiProfile::Vera)
+        .vera_extra_factory_credits()
+        .unwrap()[0];
+    let mut sim = Simulation::new();
+    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
+    let owner = sim.interner.intern("AIHouse");
+    let country = sim.interner.intern("Americans");
+    let mut house = HouseState::new(owner, 0, Some(country), false, credits, 10);
+    house.set_difficulty_for_test(crate::sim::house_state::HouseDifficulty::Hard);
+    house.play_ai_profile(AiProfile::Vera, &rules, 0, 0);
+    sim.houses.register(house);
+    sim.spawn_object("YARD", "AIHouse", 12, 12, 0, &rules)
+        .unwrap();
+    sim.spawn_object("WEAP", "AIHouse", 16, 16, 0, &rules)
+        .unwrap();
+    // The yard's node, a node not yet built, then the standing war factory.
+    sim.houses
+        .get_mut(&owner)
+        .unwrap()
+        .base_plan_mut()
+        .set_nodes_for_test(
+            [(yard, 12, true), (yard, 24, false), (weap, 16, true)]
+                .into_iter()
+                .map(|(type_or_control, at, filled)| BasePlanNode {
+                    type_or_control,
+                    packed_cell: pack_base_plan_cell(at, at),
+                    filled,
+                    retry_count: 0,
+                })
+                .collect(),
+        );
+    choose_building(
+        sim.playfield_bounds(),
+        sim.playfield_size_height(),
+        sim.object_placement_scope_depth(),
+        &sim.substrate,
+        &sim.interner,
+        &sim.type_tech_levels,
+        &sim.production,
+        &sim.terrain_objects,
+        &sim.session,
+        &sim.debug_tools,
+        &mut sim.scenario_rng,
+        &mut sim.houses,
+        sim.map.zone_grid.as_ref(),
+        sim.map.path_grid.as_deref(),
+        sim.map.resolved_terrain.as_ref(),
+        sim.map.overlay_grid.as_ref(),
+        &sim.power_states,
+        &sim.trigger_runtime,
+        &sim.ext_modules,
+        &rules,
+        owner,
+        None,
+    );
+    let types: Vec<i32> = sim.houses[&owner]
+        .base_plan()
+        .nodes()
+        .iter()
+        .map(|node| node.type_or_control)
+        .collect();
+    assert_eq!(types, [yard, yard, weap, weap]);
+}
+
+/// A player's BuildLimit also limits Brutal VERA. NPatch's AI-only limit
+/// belongs to the legacy computer production rules.
+#[test]
+fn brutal_vera_plans_an_extra_war_factory_under_the_players_build_limit() {
+    use crate::rules::vera_ai::AiProfile;
+    for (limit, expected) in [
+        ("BuildLimit=1", 1),
+        ("AIBuildLimit=1", 2),
+        ("BuildLimit=1\nAIBuildLimit=2", 1),
+    ] {
+        let rules = war_factory_rules(limit);
+        assert_eq!(rules.npatch(), limit.contains("AIBuildLimit"), "{limit}");
+        let credits = rules
+            .ai_rules(AiProfile::Vera)
+            .vera_extra_factory_credits()
+            .unwrap()[0];
+        assert_eq!(
+            war_factories_planned(&rules, AiProfile::Vera, credits),
+            expected,
+            "{limit}"
+        );
+    }
+}
+
+/// VERA improvement: a VERA AI house's extra war factory that found no site
+/// forgets it and moves to the end of the plan, so the buildings after it
+/// still go up; its first war factory, and Original AI's second, keep their
+/// places, as the original keeps every node's.
+#[test]
+fn a_vera_ai_house_s_extra_war_factory_without_a_site_waits_at_the_end_of_its_plan() {
+    use crate::rules::vera_ai::AiProfile;
+    let rules = war_factory_rules("");
+    let yard = rules.building_type_index("YARD").unwrap();
+    let weap = rules.building_type_index("WEAP").unwrap();
+    let plan = [(yard, 12), (weap, 16), (weap, 20), (yard, 24)];
+    let cell = |at| pack_base_plan_cell(at, at);
+    let after_failure = |profile: AiProfile, index: usize| {
+        let mut sim = Simulation::new();
+        let owner = sim.interner.intern("AIHouse");
+        let country = sim.interner.intern("Americans");
+        let mut house = HouseState::new(owner, 0, Some(country), false, 0, 10);
+        house.set_difficulty_for_test(crate::sim::house_state::HouseDifficulty::Hard);
+        house.play_ai_profile(profile, &rules, 0, 0);
+        house.base_plan_mut().set_nodes_for_test(
+            plan.iter()
+                .map(|&(type_or_control, at)| BasePlanNode {
+                    type_or_control,
+                    packed_cell: cell(at),
+                    filled: false,
+                    retry_count: 0,
+                })
+                .collect(),
+        );
+        sim.houses.register(house);
+        let at = plan[index].1 as i16;
+        forget_failed_site(&mut sim.houses, &rules, owner, Some(index), (at, at));
+        sim.houses[&owner]
+            .base_plan()
+            .nodes()
+            .iter()
+            .map(|node| (node.type_or_control, node.packed_cell))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        after_failure(AiProfile::Vera, 2),
+        [
+            (yard, cell(12)),
+            (weap, cell(16)),
+            (yard, cell(24)),
+            (weap, 0)
+        ]
+    );
+    assert_eq!(
+        after_failure(AiProfile::Vera, 1),
+        [
+            (yard, cell(12)),
+            (weap, 0),
+            (weap, cell(20)),
+            (yard, cell(24))
+        ]
+    );
+    assert_eq!(
+        after_failure(AiProfile::Original, 2),
+        [
+            (yard, cell(12)),
+            (weap, cell(16)),
+            (weap, 0),
+            (yard, cell(24))
+        ]
+    );
+}
+
+/// game.exe `AI_Choose_Building @ 0x004E9660` (`0x004E9985..0x004E9A95`):
+/// original RA2 splices a power plant during a blackout and beside a drained
+/// building, which gamemd's `0x004FE74D..0x004FE77C` refuse, and gives a
+/// side 2 house the Nod plant, where gamemd gives `ThirdPowerPlant=`.
+#[test]
+fn ra2_splices_power_without_the_blackout_and_drain_gates() {
+    let ini = "[BuildingTypes]\n0=GAPOWR\n1=NAPOWR\n2=YAPOWR\n3=RADAR\n\
+               [GAPOWR]\n[NAPOWR]\n[YAPOWR]\n[RADAR]\nPower=-50\n\
+               [General]\nGDIPowerPlant=GAPOWR\nNodRegularPower=NAPOWR\n\
+               ThirdPowerPlant=YAPOWR\n";
+    for ra2 in [false, true] {
+        let mut rules = RuleSet::from_ini(&IniFile::from_str(ini)).expect("power plant rules");
+        rules.set_ra2_for_test(ra2);
+        let radar = rules.object("RADAR").expect("consumer type");
+        for (side, gated, yr_plant, ra2_plant) in [
+            (0, false, Some("GAPOWR"), Some("GAPOWR")),
+            (0, true, None, Some("GAPOWR")),
+            (2, false, Some("YAPOWR"), Some("NAPOWR")),
+        ] {
+            let mut sim = Simulation::new();
+            let owner = sim.interner.intern("AI");
+            sim.houses
+                .register(HouseState::new(owner, side, None, false, 10_000, 10));
+            let mut power = PowerState::default();
+            if gated {
+                power.set_has_drained_power_source_for_test(true);
+                power.start_blackout(0, 100);
+            }
+            sim.power_states.map_mut_for_test().insert(owner, power);
+            let plant = if ra2 { ra2_plant } else { yr_plant };
+            assert_eq!(
+                super::power_plant_to_splice(
+                    &sim.substrate.entities,
+                    &sim.interner,
+                    &sim.type_tech_levels,
+                    &sim.production,
+                    &sim.session,
+                    &sim.debug_tools,
+                    &mut sim.scenario_rng,
+                    &sim.houses,
+                    &sim.power_states,
+                    &sim.trigger_runtime,
+                    &sim.ext_modules,
+                    &rules,
+                    owner,
+                    radar
+                ),
+                plant.and_then(|plant| rules.building_type_index(plant)),
+                "ra2 {ra2}, side {side}, gated {gated}"
+            );
+        }
+    }
+}
+
+/// Phobos `[AI] AIForbidConYard=yes` (`BuildingClass_KickOutUnit_
+/// CleanUpAIBuildingSpace @ 0x4451F8`): the yard's finished Construction Yard
+/// fails without a site search, and the node is marked placed with no retries
+/// so the next plan step runs (`BuildFailed @ 0x445696`).
+#[test]
+fn ai_forbid_con_yard_fails_the_build_and_marks_its_node() {
+    let (mut sim, mut rules, owner, yard, _) = exit_fixture();
+    rules.general.ai_forbid_con_yard = true;
+    rules.set_phobos_for_test(true);
+    let yard_type = rules.building_type_index("YARD").unwrap();
+    sim.houses
+        .get_mut(&owner)
+        .unwrap()
+        .base_plan_mut()
+        .set_nodes_for_test(vec![BasePlanNode {
+            type_or_control: yard_type,
+            packed_cell: pack_base_plan_cell(16, 16),
+            filled: false,
+            retry_count: 0,
+        }]);
+    let product = sim
+        .construct_object_limbo_at_height(
+            "YARD",
+            "AIHouse",
+            0,
+            0,
+            0,
+            0,
+            &rules,
+            &mut crate::sim::world::FrameEffects::default(),
+        )
+        .unwrap();
+
+    let exit = exit_building(
+        &mut sim,
+        &rules,
+        yard,
+        product,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    );
+
+    assert_eq!(exit, BuildingExit::Failed);
+    let node = sim.houses[&owner].base_plan().nodes()[0];
+    assert!(node.filled, "the gate marks the node placed");
+    assert_eq!(node.retry_count, 0, "and clears its attempts");
+    assert!(
+        sim.substrate.entities.get(product).is_some(),
+        "the product waits in limbo; only the placement is refused"
+    );
+}
+
+const CLEAN_WALL_RULES: &str = "[General]\nAIAlternateProductionCreditCutoff=2000\n\
+    MaximumBuildingPlacementFailures=2\n\
+    [InfantryTypes]\n[AircraftTypes]\n[VehicleTypes]\n0=TANK\n\
+    [BuildingTypes]\n0=YARD\n1=WALL\n2=GUARDED\n\
+    [YARD]\nStrength=1000\nConstructionYard=yes\n\
+    [WALL]\nStrength=300\nWall=yes\nGuardRange=4\n\
+    [GUARDED]\nStrength=500\nProtectWithWall=yes\n\
+    [TANK]\nStrength=300\nSpeed=5\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+    [Clear]\nBuildable=yes\n";
+
+fn clean_wall_fixture() -> (
+    Simulation,
+    RuleSet,
+    crate::rules::overlay_types::OverlayTypeRegistry,
+    InternedId,
+    u64,
+    u64,
+) {
+    let rules = RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str(CLEAN_WALL_RULES),
+        &IniFile::from_str(
+            "[YARD]\nFoundation=2x2\n[WALL]\nFoundation=1x1\nToOverlay=WALL\n[GUARDED]\nFoundation=1x1\n",
+        ),
+    )
+    .unwrap();
+    let registry = crate::rules::overlay_types::OverlayTypeRegistry::from_ini(
+        &IniFile::from_str("[General]\n[OverlayTypes]\n0=WALL\n[WALL]\nWall=yes\nStrength=300\n"),
+        None,
+    );
+    let mut sim = Simulation::new();
+    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
+    let owner = sim.interner.intern("AIHouse");
+    let country = sim.interner.intern("Americans");
+    sim.houses
+        .register(HouseState::new(owner, 0, Some(country), false, 10_000, 10));
+    let yard = sim
+        .spawn_object("YARD", "AIHouse", 12, 12, 0, &rules)
+        .unwrap();
+    let wall = rules.building_type_index("WALL").unwrap();
+    sim.houses
+        .get_mut(&owner)
+        .unwrap()
+        .base_plan_mut()
+        .set_nodes_for_test(vec![BasePlanNode {
+            type_or_control: wall,
+            packed_cell: pack_base_plan_cell(16, 16),
+            filled: false,
+            retry_count: 0,
+        }]);
+    sim.substrate
+        .base_reservations
+        .reserve(sim.map.resolved_terrain.as_ref(), 16, 16, 0);
+    let product = sim
+        .construct_object_limbo_at_height(
+            "WALL",
+            "AIHouse",
+            0,
+            0,
+            0,
+            0,
+            &rules,
+            &mut crate::sim::world::FrameEffects::default(),
+        )
+        .unwrap();
+    (sim, rules, registry, owner, yard, product)
+}
+
+/// Phobos `AICleanWallNode` (`BuildingClass_KickOutUnit_CleanUpAIBuildingSpace
+/// @ 0x4451F8`): the wall is admitted only while one of its eight neighbours
+/// holds a `ProtectWithWall=` building.
+#[test]
+fn a_wall_needs_a_protect_with_wall_neighbour_to_be_admitted() {
+    let (mut sim, mut rules, _registry, owner, yard, product) = clean_wall_fixture();
+    rules.general.ai_clean_wall_node = true;
+    rules.set_phobos_for_test(true);
+
+    let exit = exit_building(
+        &mut sim,
+        &rules,
+        yard,
+        product,
+        None,
+        &mut crate::sim::world::FrameEffects::default(),
+    );
+    assert_eq!(
+        exit,
+        BuildingExit::Failed,
+        "a wall without a ProtectWithWall neighbour is refused"
+    );
+    assert!(
+        sim.houses[&owner].base_plan().nodes().is_empty(),
+        "and its wall node is removed"
+    );
+
+    assert!(!wall_protected_by_neighbour(
+        &sim.substrate.entities,
+        &sim.interner,
+        &sim.substrate.occupancy,
+        &rules,
+        (16, 16),
+    ));
+
+    sim.spawn_object("GUARDED", "AIHouse", 17, 16, 0, &rules)
+        .unwrap();
+    assert!(wall_protected_by_neighbour(
+        &sim.substrate.entities,
+        &sim.interner,
+        &sim.substrate.occupancy,
+        &rules,
+        (16, 16),
+    ));
+}
+
+/// Phobos `AINodeWallsOnly=yes` (`0x5887C1`, `0x5885D1`): a direction is
+/// admitted only when its adjacent cell is a base node of the same wall type.
+#[test]
+fn a_wall_run_starts_only_from_a_base_node() {
+    let (sim, rules, _registry, owner, _yard, _product) = clean_wall_fixture();
+    let wall = rules.object("WALL").unwrap();
+
+    assert!(crate::sim::production::wall_cell_is_base_node(
+        &sim.houses,
+        &rules,
+        owner,
+        wall,
+        (16, 16)
+    ));
+    assert!(!crate::sim::production::wall_cell_is_base_node(
+        &sim.houses,
+        &rules,
+        owner,
+        wall,
+        (20, 20)
+    ));
+}
+
+/// Phobos `AINodeWallsOnly=yes`: `autofill_walls` extends a run into a
+/// direction only when the adjacent cell is a matching base node; with the
+/// key off both cardinal directions extend.
+#[test]
+fn ai_node_walls_only_extends_the_run_into_a_matching_node() {
+    for (gate, west_wall) in [(true, false), (false, true)] {
+        let (mut sim, mut rules, registry, owner, _yard, _product) = clean_wall_fixture();
+        rules.general.ai_node_walls_only = gate;
+        rules.set_phobos_for_test(true);
+        let wall_type = rules.building_type_index("WALL").unwrap();
+        sim.houses
+            .get_mut(&owner)
+            .unwrap()
+            .base_plan_mut()
+            .set_nodes_for_test(vec![BasePlanNode {
+                type_or_control: wall_type,
+                packed_cell: pack_base_plan_cell(17, 16),
+                filled: false,
+                retry_count: 0,
+            }]);
+        let wall = rules.object("WALL").unwrap();
+        let wall_overlay = registry.id_for_name("WALL").expect("wall overlay");
+        // `flat_ground` builds a 32x32 resolved terrain.
+        sim.map.overlay_grid = Some(crate::sim::overlay_grid::OverlayGrid::new(32, 32));
+        for x in [14, 18] {
+            let cell = sim
+                .map
+                .overlay_grid
+                .as_mut()
+                .expect("overlay grid")
+                .cell_mut_for_test(x, 16);
+            cell.overlay_id = Some(wall_overlay);
+            cell.wall_owner = Some(owner);
+        }
+        crate::sim::production::autofill_walls(
+            &mut sim,
+            &rules,
+            &registry,
+            wall,
+            (16, 16),
+            owner,
+            &mut crate::sim::world::FrameEffects::default(),
+        );
+        let has_wall = |x, y| {
+            sim.map.overlay_grid.as_ref().is_some_and(|grid| {
+                let cell = grid.cell(x, y);
+                cell.overlay_id == Some(wall_overlay) && cell.wall_owner == Some(owner)
+            })
+        };
+        assert!(has_wall(17, 16), "gate={gate}: east run");
+        assert_eq!(has_wall(15, 16), west_wall, "gate={gate}: west run");
+    }
+}
+
+/// Phobos `BaseClass_GetBaseNodeIndex_CheckValidBaseNode @ 0x42EB8E`: the
+/// open-node (`-1`) lookup rejects a placed Construction Yard node, so the plan
+/// moves on instead of replanning the yard through `node_may_replan`.
+#[test]
+fn ai_forbid_con_yard_rejects_a_placed_yard_node_in_the_open_node_scan() {
+    let mut rules = RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str(
+            "[General]\nAIAlternateProductionCreditCutoff=2000\n[AI]\nAIForbidConYard=yes\n\
+             [InfantryTypes]\n[AircraftTypes]\n[VehicleTypes]\n\
+             [BuildingTypes]\n0=YARD\n1=PLAIN\n\
+             [YARD]\nConstructionYard=yes\nPower=10\n[PLAIN]\nPower=-5\n",
+        ),
+        &IniFile::from_str("[YARD]\nFoundation=2x2\n[PLAIN]\nFoundation=2x2\n"),
+    )
+    .unwrap();
+    assert!(rules.phobos());
+    let mut sim = Simulation::new();
+    crate::sim::arena_fixture::flat_ground(&mut sim, &rules);
+    let owner = sim.interner.intern("AIHouse");
+    sim.houses
+        .register(HouseState::new(owner, 0, None, false, 10_000, 10));
+    let yard = rules.building_type_index("YARD").unwrap();
+    let plain = rules.building_type_index("PLAIN").unwrap();
+    sim.houses
+        .get_mut(&owner)
+        .unwrap()
+        .base_plan_mut()
+        .set_nodes_for_test(vec![
+            BasePlanNode {
+                type_or_control: yard,
+                packed_cell: pack_base_plan_cell(16, 16),
+                filled: true,
+                retry_count: 0,
+            },
+            BasePlanNode {
+                type_or_control: plain,
+                packed_cell: pack_base_plan_cell(20, 20),
+                filled: false,
+                retry_count: 0,
+            },
+        ]);
+
+    let find = |sim: &Simulation, rules: &RuleSet| {
+        let mut houses = sim.houses.clone();
+        find_node(
+            &sim.substrate,
+            &sim.session,
+            &mut houses,
+            sim.map.overlay_grid.as_ref(),
+            rules,
+            owner,
+            -1,
+            None,
+        )
+    };
+    assert_eq!(
+        find(&sim, &rules),
+        Some(0),
+        "a campaign returns the open node at 0x0042EB7D, before the hook"
+    );
+    sim.session
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
+    assert_eq!(find(&sim, &rules), Some(1), "the yard node is skipped");
+    rules.set_phobos_for_test(false);
+    assert_eq!(
+        find(&sim, &rules),
+        Some(0),
+        "without the Phobos switch the placed node is replanned as before"
+    );
+}
+
+/// `NumConYards` (`ConYards.Count`) counts `BuildingClass` objects: a unit
+/// whose type carries `ConstructionYard=yes` must not answer the
+/// `AIAutoDeployMCV` / `AISetBaseCenter` gate.
+#[test]
+fn a_unit_with_the_yard_flag_is_not_a_construction_yard() {
+    let rules = RuleSet::from_ini_with_fixed_art_for_test(
+        &IniFile::from_str(
+            "[BuildingTypes]\n0=YARD\n[VehicleTypes]\n0=YARDU\n\
+             [InfantryTypes]\n[AircraftTypes]\n\
+             [YARD]\nConstructionYard=yes\n[YARDU]\nConstructionYard=yes\n",
+        ),
+        &IniFile::from_str("[YARD]\nFoundation=2x2\n[YARDU]\n"),
+    )
+    .unwrap();
+    let mut sim = Simulation::new();
+    let owner = sim.interner.intern("AIHouse");
+    sim.houses
+        .register(HouseState::new(owner, 0, None, false, 10_000, 10));
+    for (id, name, category) in [
+        (
+            1u64,
+            "YARD",
+            crate::map::entities::EntityCategory::Structure,
+        ),
+        (2, "YARDU", crate::map::entities::EntityCategory::Unit),
+    ] {
+        sim.substrate.entities.insert(
+            crate::sim::game_entity::GameEntity::new_at_frame_zero_for_test(
+                id,
+                12,
+                12,
+                0,
+                0,
+                owner,
+                crate::sim::combat::Health::new(500),
+                sim.interner.intern(name),
+                category,
+                0,
+                5,
+                false,
+            ),
+        );
+        sim.substrate
+            .entities
+            .get_mut(id)
+            .unwrap()
+            .lifecycle
+            .set_in_limbo_for_test(false);
+    }
+
+    assert_eq!(
+        con_yard_count(&sim.substrate.entities, &sim.interner, &rules, owner),
+        1,
+        "only the building counts"
+    );
+}

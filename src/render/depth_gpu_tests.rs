@@ -1,0 +1,925 @@
+//! Offscreen regression coverage for the actual tactical depth shaders.
+//!
+//! These tests upload production `SpriteInstance`/`CameraUniform` data and
+//! execute the checked-in WGSL. They do not replace shader math with a CPU
+//! implementation. Synthetic texels isolate depth admission, transparent holes,
+//! BUILDNGZ seed handling, indexed VXL palettes, and tint preservation. A stock
+//! cliff case also exercises the production asset decoder and terrain instance
+//! builder. These are Rust regressions, not gamemd pixel-parity goldens.
+//! Pipeline setup is a minimal offscreen harness, so production draw-list
+//! routing still needs its own tests/comparison.
+//!
+//! Run explicitly on a machine with a wgpu adapter:
+//! `cargo test -p vera20k-render --lib render::depth_gpu_tests:: -- --ignored`
+
+use std::mem::size_of;
+use std::time::Duration;
+
+use wgpu::util::DeviceExt;
+
+use super::batch::{CameraUniform, SpriteInstance};
+use super::draw_state::DrawState;
+use super::frame_readback::PendingTextureReadback;
+use super::gpu::block_on;
+use super::native_z::{Z_GRADIENT_ZSHAPE_FLAG, ZGradient};
+
+pub const SIDE: u32 = 8;
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
+pub const RED: [u8; 4] = [255, 0, 0, 255];
+pub const GREEN: [u8; 4] = [0, 255, 0, 255];
+pub const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+#[derive(Clone, Copy, Debug)]
+pub enum Shader {
+    Batch,
+    Terrain,
+    SpriteRead,
+    SpriteWrite,
+    Voxel,
+}
+
+impl Shader {
+    fn source(self) -> String {
+        use super::tactical_shader::{sprite_source, world_source};
+        match self {
+            Self::Batch => sprite_source(include_str!("batch_shader.wgsl")),
+            Self::Terrain => world_source(include_str!("zdepth_shader.wgsl")),
+            Self::SpriteRead | Self::SpriteWrite => {
+                sprite_source(include_str!("zsprite_shader.wgsl"))
+            }
+            Self::Voxel => world_source(include_str!("sprite_voxel_shader.wgsl")),
+        }
+    }
+
+    fn writes_depth(self) -> bool {
+        matches!(self, Self::Terrain | Self::SpriteWrite)
+    }
+}
+
+#[derive(Clone)]
+pub struct Layer {
+    shader: Shader,
+    pub instance: SpriteInstance,
+    rgba: Vec<u8>,
+    z_bytes: Vec<u8>,
+    source_size: [u32; 2],
+    indices: Vec<u8>,
+    /// The skip table's one slot for this layer (`render::zshape_skips`): a
+    /// byte per frame row, read when `fx_params.w` is 1. Empty binds no rows.
+    skip_rows: Vec<u8>,
+    palette_override: Option<Vec<u8>>,
+    /// A palette-indexed SHP page: these palette rows take the colour binding
+    /// in place of `rgba`, and the instance's `source_palette` picks the row.
+    palette_rows: Option<Vec<u8>>,
+}
+
+impl Layer {
+    pub fn solid(shader: Shader, rgba: [u8; 4], z_adjust: f32) -> Self {
+        Self {
+            shader,
+            instance: SpriteInstance {
+                position: [0.0, 0.0],
+                size: [SIDE as f32; 2],
+                uv_size: [1.0; 2],
+                tint: [1.0; 3],
+                alpha: 1.0,
+                depth: 0.5,
+                z_adjust,
+                z_gradient: ZGradient::Flat as u32,
+                ..Default::default()
+            },
+            rgba: rgba.repeat((SIDE * SIDE) as usize),
+            z_bytes: vec![0; (SIDE * SIDE) as usize],
+            source_size: [SIDE; 2],
+            indices: vec![33; (SIDE * SIDE) as usize],
+            skip_rows: Vec::new(),
+            palette_override: None,
+            palette_rows: None,
+        }
+    }
+
+    pub fn hole(&mut self, x: u32, y: u32) {
+        let pixel = (y * self.source_size[0] + x) as usize;
+        self.rgba[pixel * 4 + 3] = 0;
+        self.indices[pixel] = 0;
+    }
+}
+
+pub struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+impl Gpu {
+    pub fn new() -> Self {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: None,
+            ..Default::default()
+        }))
+        .expect("explicit GPU regression test requires a wgpu adapter");
+        eprintln!("Depth shader test adapter: {:?}", adapter.get_info());
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("Depth shader regression device"),
+            ..Default::default()
+        }))
+        .expect("request offscreen test device");
+        Self { device, queue }
+    }
+
+    fn texture(
+        &self,
+        format: wgpu::TextureFormat,
+        bytes: &[u8],
+        size: [u32; 2],
+    ) -> wgpu::TextureView {
+        self.device
+            .create_texture_with_data(
+                &self.queue,
+                &wgpu::TextureDescriptor {
+                    texture_binding_view_dimension: None,
+                    label: Some("Depth test source"),
+                    size: extent(size),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                bytes,
+            )
+            .create_view(&Default::default())
+    }
+
+    pub fn render(&self, layers: &[Layer]) -> Vec<[u8; 4]> {
+        self.render_sized(layers, [SIDE; 2])
+    }
+
+    fn render_sized(&self, layers: &[Layer], size: [u32; 2]) -> Vec<[u8; 4]> {
+        self.render_sized_zoom(layers, size, 1.0)
+    }
+
+    fn render_sized_zoom(&self, layers: &[Layer], size: [u32; 2], zoom: f32) -> Vec<[u8; 4]> {
+        let camera = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Depth test camera"),
+                contents: bytemuck::bytes_of(&CameraUniform {
+                    screen_size: [size[0] as f32, size[1] as f32],
+                    camera_pos: [0.0; 2],
+                    zoom,
+                    world_origin_y: -100.0,
+                    world_height: 256.0,
+                    _pad: 0.0,
+
+                    native_z_origin_y: 0.0,
+                    native_z_pan: 0.0,
+                }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let (neutral_a, neutral_a_uniform) =
+            super::shroud_buffer::neutral_gpu_source(&self.device, &self.queue);
+        let sampler = self
+            .device
+            .create_sampler(&wgpu::SamplerDescriptor::default());
+        let color = self.device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
+            label: Some("Depth test output"),
+            size: extent(size),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let depth = self.device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
+            label: Some("Depth test shared Z"),
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ..color_descriptor(size)
+        });
+        let color_view = color.create_view(&Default::default());
+        let depth_view = depth.create_view(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+
+        for (index, layer) in layers.iter().enumerate() {
+            let module = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("Production tactical shader under test"),
+                    source: wgpu::ShaderSource::Wgsl(layer.shader.source().into()),
+                });
+            let pipeline = self
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("Offscreen tactical shader harness"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some(if matches!(layer.shader, Shader::Batch) {
+                            "vs_depth"
+                        } else {
+                            "vs_main"
+                        }),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: size_of::<SpriteInstance>() as u64,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &crate::render::batch::SPRITE_INSTANCE_ATTRIBUTES,
+                        })],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(if matches!(layer.shader, Shader::SpriteWrite) {
+                            "fs_write"
+                        } else {
+                            "fs_main"
+                        }),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: FORMAT,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(layer.shader.writes_depth()),
+                        // TMP leaf 0x547CF0 admits equality. Ordinary SHP leaves
+                        // 0x494B60/0x497FD0 and building leaves 0x4958D0/0x4990E0
+                        // use strict less-than. This exercises those contracts,
+                        // not production BatchRenderer's pipeline selection.
+                        depth_compare: Some(if matches!(layer.shader, Shader::Terrain) {
+                            wgpu::CompareFunction::LessEqual
+                        } else {
+                            wgpu::CompareFunction::Less
+                        }),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            let camera_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Depth test camera group"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: camera.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&neutral_a),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: neutral_a_uniform.as_entire_binding(),
+                    },
+                ],
+            });
+            let voxel = matches!(layer.shader, Shader::Voxel);
+            let color_source = if voxel {
+                self.texture(
+                    wgpu::TextureFormat::R8Uint,
+                    &layer.indices,
+                    layer.source_size,
+                )
+            } else if let Some(rows) = &layer.palette_rows {
+                self.texture(
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    rows,
+                    [256, (rows.len() / 1024) as u32],
+                )
+            } else {
+                // Tile pages are encoded, like production's; RGBA pages are sRGB.
+                self.texture(
+                    if matches!(layer.shader, Shader::Terrain) {
+                        wgpu::TextureFormat::Rgba8Unorm
+                    } else {
+                        wgpu::TextureFormat::Rgba8UnormSrgb
+                    },
+                    &layer.rgba,
+                    layer.source_size,
+                )
+            };
+            let z_source = self.texture(
+                wgpu::TextureFormat::R8Unorm,
+                &layer.z_bytes,
+                layer.source_size,
+            );
+            // A voxel page's HD indices (`sprite_voxel_shader.wgsl`): none,
+            // the 1x1 placeholder production binds where a page has no HD.
+            let voxel_hd = self.texture(wgpu::TextureFormat::R8Uint, &[0], [1, 1]);
+            let mut texture_entries = vec![wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&color_source),
+            }];
+            texture_entries.push(if voxel {
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&voxel_hd),
+                }
+            } else {
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                }
+            });
+            if matches!(layer.shader, Shader::Terrain) {
+                texture_entries.push(wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&z_source),
+                });
+            }
+            // The actual indexed shader takes non-remap byte 33 from the
+            // palette and byte 16 from house row 1. Row 0 is deliberately red.
+            // Its declared sampler is unused by textureLoad, so the automatic
+            // pipeline layout contains only the two live texture bindings.
+            let mut palette_bytes = vec![0; 256 * 4];
+            palette_bytes[33 * 4..34 * 4].copy_from_slice(&layer.rgba[..4]);
+            if let Some(bytes) = &layer.palette_override {
+                palette_bytes.clone_from(bytes);
+            }
+            let palette = self.texture(wgpu::TextureFormat::Rgba8Unorm, &palette_bytes, [256, 1]);
+            let ramp_bytes = if layer.palette_override.is_some() {
+                palette_bytes[16 * 4..32 * 4].repeat(2)
+            } else {
+                [RED.repeat(16), GREEN.repeat(16)].concat()
+            };
+            let house_ramp = self.texture(wgpu::TextureFormat::Rgba8Unorm, &ramp_bytes, [16, 2]);
+            let voxel_palette_group = voxel.then(|| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Depth test indexed VXL palette and house ramp"),
+                    layout: &pipeline.get_bind_group_layout(2),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&palette),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&house_ramp),
+                        },
+                    ],
+                })
+            });
+            // TMP uses its packed depth plane; VXL already uploaded the indexed
+            // source at binding 0. Do not manufacture an unused SHP plane from
+            // Layer::solid's default dimensions for resized TMP fixtures.
+            let index_source = matches!(
+                layer.shader,
+                Shader::Batch | Shader::SpriteRead | Shader::SpriteWrite
+            )
+            .then(|| {
+                self.texture(
+                    wgpu::TextureFormat::R8Uint,
+                    &layer.indices,
+                    layer.source_size,
+                )
+            });
+            if let Some(index_source) = &index_source {
+                texture_entries.push(wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(index_source),
+                });
+            }
+            // The SHP blitters' page also binds a picture HD binding's house
+            // layer and house ramps (`sprite_source.wgsl`): the placeholders an
+            // ordinary page binds.
+            let hd_placeholders = index_source.is_some().then(|| {
+                (
+                    self.texture(wgpu::TextureFormat::Rg8Unorm, &[0; 2], [1, 1]),
+                    self.texture(wgpu::TextureFormat::Rgba8Unorm, &[0; 4], [1, 1]),
+                )
+            });
+            if let Some((house, low_page)) = &hd_placeholders {
+                texture_entries.push(wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(house),
+                });
+                texture_entries.push(wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(low_page),
+                });
+            }
+            let texture_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Depth test source group"),
+                layout: &pipeline.get_bind_group_layout(1),
+                entries: &texture_entries,
+            });
+            let skip_table = self.texture(
+                wgpu::TextureFormat::R8Uint,
+                if layer.skip_rows.is_empty() {
+                    &[0]
+                } else {
+                    &layer.skip_rows
+                },
+                [layer.skip_rows.len().max(1) as u32, 1],
+            );
+            let zshape_group = matches!(layer.shader, Shader::SpriteRead | Shader::SpriteWrite)
+                .then(|| {
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Depth test zshape group"),
+                        layout: &pipeline.get_bind_group_layout(2),
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&z_source),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&skip_table),
+                            },
+                        ],
+                    })
+                });
+            let instances = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Production SpriteInstance bytes"),
+                    contents: bytemuck::bytes_of(&layer.instance),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Depth shader regression draw"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: if index == 0 {
+                            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: if index == 0 {
+                            wgpu::LoadOp::Clear(super::native_z::STORED_DEPTH_CLEAR)
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &camera_group, &[]);
+            pass.set_bind_group(1, &texture_group, &[]);
+            if let Some(group) = &zshape_group {
+                pass.set_bind_group(2, group, &[]);
+            }
+            if let Some(group) = &voxel_palette_group {
+                pass.set_bind_group(2, group, &[]);
+            }
+            pass.set_vertex_buffer(0, instances.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+
+        let readback = PendingTextureReadback::encode(
+            &self.device,
+            &mut encoder,
+            &color,
+            FORMAT,
+            size[0],
+            size[1],
+        )
+        .expect("encode offscreen readback");
+        let submission = self.queue.submit([encoder.finish()]);
+        readback
+            .finish(&self.device, submission, Duration::from_secs(10))
+            .expect("read actual GPU pixels")
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bgra| [bgra[2], bgra[1], bgra[0], bgra[3]])
+            .collect()
+    }
+}
+
+fn extent(size: [u32; 2]) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: size[0],
+        height: size[1],
+        depth_or_array_layers: 1,
+    }
+}
+
+fn color_descriptor(size: [u32; 2]) -> wgpu::TextureDescriptor<'static> {
+    wgpu::TextureDescriptor {
+        texture_binding_view_dimension: None,
+        label: None,
+        size: extent(size),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    }
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter; run explicitly"]
+fn shaped_sprites_use_original_gradient_seed() {
+    let native = crate::test_fixture::json("tools/spatial_oracle/ore_shape_clip.json");
+    let gpu = Gpu::new();
+    for gradient in 0..=2 {
+        let row = native["shape_seeds"]
+            .as_array()
+            .expect("original seed controls")
+            .iter()
+            .find(|row| {
+                row["gradient"].as_u64() == Some(gradient)
+                    && row["screen_top"].as_i64() == Some(0)
+                    && row["height"].as_u64() == Some(u64::from(SIDE))
+                    && row["z_adjust"].as_i64() == Some(-1)
+            })
+            .expect("original 8-row shape seed");
+        let seed = row["seed"].as_i64().expect("native seed") as i32;
+        let mut shape = Layer::solid(Shader::SpriteWrite, BLUE, -1.0);
+        shape.instance.z_gradient = gradient as u32 | Z_GRADIENT_ZSHAPE_FLAG;
+        shape.z_bytes.fill(128);
+        for y in 0..SIDE {
+            shape.z_bytes[(y * SIDE + 1) as usize] = 129;
+            shape.z_bytes[(y * SIDE + 6) as usize] = 127;
+        }
+        let pixels = gpu.render(&[
+            Layer::solid(
+                Shader::Terrain,
+                RED,
+                (seed - super::native_z::DEFAULT_Z) as f32,
+            ),
+            shape,
+        ]);
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                assert_eq!(
+                    pixels[(y * SIDE + x) as usize],
+                    if x == 1 { BLUE } else { RED },
+                    "native gradient{gradient} seed{seed}, shape admission at ({x},{y})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter; run explicitly"]
+fn depth_sprite_preserves_batch_tint_and_opacity() {
+    let gpu = Gpu::new();
+    let mut ordinary = Layer::solid(Shader::Batch, [120, 160, 200, 255], -8.0);
+    ordinary.instance.tint = [0.5, 1.3, 0.75];
+    ordinary.instance.alpha = 0.75;
+    ordinary.instance.draw_state = DrawState {
+        fx_params: [0.6, 0.0, 1.0, 0.0],
+        ..Default::default()
+    };
+    let baseline = gpu.render(std::slice::from_ref(&ordinary));
+    ordinary.shader = Shader::SpriteRead;
+    let depth_read = gpu.render(std::slice::from_ref(&ordinary));
+    ordinary.shader = Shader::SpriteWrite;
+    let depth_write = gpu.render(std::slice::from_ref(&ordinary));
+    for (index, expected) in baseline.iter().enumerate() {
+        for actual in [depth_read[index], depth_write[index]] {
+            for channel in 0..4 {
+                assert!(
+                    actual[channel].abs_diff(expected[channel]) <= 1,
+                    "depth pipeline changed batch color/opacity at pixel {index}: {actual:?} != {expected:?}"
+                );
+            }
+        }
+    }
+    // Ensure the test isn't vacuously comparing empty images.
+    assert!(
+        baseline
+            .iter()
+            .all(|pixel| pixel[0] > 10 && pixel[1] > 10 && pixel[2] > 10)
+    );
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter; run explicitly"]
+fn composite_rect_flag_uses_zshape_origin_without_view_clip() {
+    use super::native_z::{
+        DEFAULT_Z, Z_GRADIENT_COMPOSITE_RECT_FLAG, pack_voxel_z_gradient, pack_z_gradient,
+        sprite_row_z,
+    };
+
+    let gpu = Gpu::new();
+    let probe_y = 6u32;
+    let probe_index = (probe_y * SIDE + 4) as usize;
+    let z_composite = sprite_row_z(ZGradient::Vertical, 2, 20, 0, probe_y as i32 - 2);
+    let z_padded = sprite_row_z(ZGradient::Vertical, 0, SIDE as i32, 0, probe_y as i32);
+    assert!(z_composite + 1 < z_padded);
+    let background = Layer::solid(Shader::Terrain, RED, (z_composite + 1 - DEFAULT_Z) as f32);
+
+    let render_with_gradient = |z_gradient: u32| {
+        let mut sprite = Layer::solid(Shader::SpriteRead, BLUE, 0.0);
+        sprite.instance.z_gradient = z_gradient;
+        sprite.instance.zshape_origin = [2.0, 20.0];
+        sprite.instance.draw_state = DrawState {
+            fx_params: [1.0, 0.0, 1.0, 5.0],
+            ..Default::default()
+        };
+        gpu.render(&[background.clone(), sprite])[probe_index]
+    };
+
+    // Unclipped composite rect seeds from zshape_origin and ignores view height 5.
+    assert_eq!(
+        render_with_gradient(
+            pack_z_gradient(ZGradient::Vertical, false) | Z_GRADIENT_COMPOSITE_RECT_FLAG
+        ),
+        BLUE
+    );
+    // Without the composite rect flag, zsprite_shader falls back to the padded quad.
+    assert_eq!(
+        render_with_gradient(pack_z_gradient(ZGradient::Vertical, false)),
+        RED
+    );
+    // With the view-clip flag, fragments at y = 6 are clipped by view height 5.
+    assert_eq!(
+        render_with_gradient(pack_voxel_z_gradient(ZGradient::Vertical, false)),
+        RED
+    );
+}
+
+/// Native goldens contain no retail art: original gamemd palette/scanline
+/// instructions were executed over a synthetic palette covering every channel
+/// byte. Every N27/N53 row and 240..254 mask lane reaches the production WGSL
+/// entrypoint with production vertex ABI, sRGB textures and framebuffer writes.
+#[test]
+#[ignore = "requires a wgpu adapter; run explicitly"]
+fn native_palette_tables_match_all_ordinary_shader_pixels() {
+    use super::native_surface_format::ACTIVE_RETAIL_RGB565_PRESENTATION;
+    use super::palette_light::{PaletteLight, native_fixtures, native_row};
+    let gpu = Gpu::new();
+    let rgba: Vec<u8> = (0..=255u8)
+        .flat_map(|i| [i, i.wrapping_mul(73), 255 - i, if i == 0 { 0 } else { 255 }])
+        .collect();
+    for fixture in native_fixtures() {
+        for shader in [
+            Shader::Batch,
+            Shader::Terrain,
+            Shader::SpriteRead,
+            Shader::SpriteWrite,
+            Shader::Voxel,
+        ] {
+            // TMP owns the ordinary mask; house exemption belongs to SHP/VXL.
+            if fixture.house && matches!(shader, Shader::Terrain) {
+                continue;
+            }
+            let layers: Vec<_> = (0..fixture.rows)
+                .map(|row| {
+                    let brightness = (0..=2000)
+                        .find(|b| native_row(*b, 127, fixture.rows) == row)
+                        .unwrap();
+                    let mut layer = Layer::solid(shader, RED, 0.0);
+                    layer.source_size = [256, 1];
+                    layer.rgba.clone_from(&rgba);
+                    layer.z_bytes = vec![0; 256];
+                    layer.indices = (0..=255u8).collect();
+                    layer.palette_override = Some(rgba.clone());
+                    layer.instance.position = [0.0, row as f32];
+                    layer.instance.size = [256.0, 1.0];
+                    layer.instance.palette_light = if fixture.plain {
+                        PaletteLight::plain(fixture.rows, brightness)
+                    } else {
+                        PaletteLight::new(fixture.rgb, fixture.rows, brightness, fixture.house)
+                    };
+                    layer
+                })
+                .collect();
+            let actual = gpu.render_sized(&layers, [256, fixture.rows]);
+            for (pixel, (got, bytes)) in actual
+                .iter()
+                .zip(fixture.bytes.as_chunks::<2>().0)
+                .enumerate()
+            {
+                let word = if pixel % 256 == 0 {
+                    0
+                } else {
+                    u16::from_le_bytes(*bytes)
+                };
+                let stored = [
+                    ((word >> 11) as u8) << 3,
+                    (((word >> 5) & 63) as u8) << 2,
+                    ((word & 31) as u8) << 3,
+                    255,
+                ];
+                let wanted = ACTIVE_RETAIL_RGB565_PRESENTATION.quantize_rgba8(stored);
+                assert_eq!(
+                    *got,
+                    wanted,
+                    "{shader:?}, rgb={:?}, N={}, mask={}, row={}, index={}",
+                    fixture.rgb,
+                    fixture.rows,
+                    fixture.house,
+                    pixel / 256,
+                    pixel % 256
+                );
+            }
+        }
+    }
+}
+
+/// The colour word a draw's [`super::palette_light::PaletteLight`] carries
+/// reaches every ordinary shader's pixels ORed into the native RGB565 word
+/// after the conversion, as the tinted blitters OR it (`0x00494CD9`,
+/// `0x00498293`, `0x004993C2`; `tools/superweapon_oracle.py` `blitters`),
+/// and never reaches a source hole.
+#[test]
+#[ignore = "requires a wgpu adapter; run explicitly"]
+fn colour_word_ors_into_every_ordinary_shader_pixel() {
+    use super::native_surface_format::ACTIVE_RETAIL_RGB565_PRESENTATION;
+    use super::palette_light::{PaletteLight, native_fixtures, native_row};
+    let gpu = Gpu::new();
+    let rgba: Vec<u8> = (0..=255u8)
+        .flat_map(|i| [i, i.wrapping_mul(73), 255 - i, if i == 0 { 0 } else { 255 }])
+        .collect();
+    let fixture = native_fixtures()
+        .into_iter()
+        .find(|f| f.house && f.rows == 53)
+        .unwrap();
+    let row = 26;
+    let brightness = (0..=2000)
+        .find(|b| native_row(*b, 127, fixture.rows) == row)
+        .unwrap();
+    for colour in [0x0018u16, 0xE000, 0xE798] {
+        for shader in [
+            Shader::Batch,
+            Shader::SpriteRead,
+            Shader::SpriteWrite,
+            Shader::Voxel,
+        ] {
+            let mut layer = Layer::solid(shader, RED, 0.0);
+            layer.source_size = [256, 1];
+            layer.rgba.clone_from(&rgba);
+            layer.z_bytes = vec![0; 256];
+            layer.indices = (0..=255u8).collect();
+            layer.palette_override = Some(rgba.clone());
+            layer.instance.size = [256.0, 1.0];
+            layer.instance.palette_light =
+                PaletteLight::new(fixture.rgb, fixture.rows, brightness, fixture.house)
+                    .with_colour_word(colour);
+            let actual = gpu.render_sized(&[layer], [256, 1]);
+            for (index, got) in actual.iter().enumerate() {
+                let offset = (row as usize * 256 + index) * 2;
+                let word = if index == 0 {
+                    0
+                } else {
+                    u16::from_le_bytes(fixture.bytes[offset..offset + 2].try_into().unwrap())
+                        | colour
+                };
+                let stored = [
+                    ((word >> 11) as u8) << 3,
+                    (((word >> 5) & 63) as u8) << 2,
+                    ((word & 31) as u8) << 3,
+                    255,
+                ];
+                assert_eq!(
+                    *got,
+                    ACTIVE_RETAIL_RGB565_PRESENTATION.quantize_rgba8(stored),
+                    "{shader:?}, colour {colour:#06x}, index {index}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn native_shp_loader_atlas_palette_indices_reach_production_pixels() {
+    let gpu = Gpu::new();
+    let probe = super::sprite_atlas::native_palette_probe_page();
+    let fixture = super::palette_light::native_fixtures()
+        .into_iter()
+        .find(|f| f.house && f.rows == 53 && f.rgb == [992, 768, 512])
+        .unwrap();
+    let profile = super::native_surface_format::ACTIVE_RETAIL_RGB565_PRESENTATION;
+    for shader in [Shader::Batch, Shader::SpriteRead, Shader::SpriteWrite] {
+        let mut layer = Layer::solid(shader, RED, 0.0);
+        layer.palette_rows = Some(probe.palette_row.clone());
+        layer.instance.source_palette = 1;
+        layer.indices = probe.indices.clone();
+        layer.source_size = probe.size;
+        layer.z_bytes = vec![0; (probe.size[0] * probe.size[1]) as usize];
+        layer.instance.size = [256.0, 1.0];
+        layer.instance.uv_origin = [3.0 / 262.0, 1.0 / 3.0];
+        layer.instance.uv_size = [256.0 / 262.0, 1.0 / 3.0];
+        layer.instance.palette_light =
+            super::palette_light::PaletteLight::new(fixture.rgb, 53, 1000, true);
+        let actual = gpu.render_sized(&[layer], [256, 1]);
+        for (i, got) in actual.iter().enumerate() {
+            let offset = (26 * 256 + i) * 2;
+            let word = if i == 0 {
+                0
+            } else {
+                u16::from_le_bytes(fixture.bytes[offset..offset + 2].try_into().unwrap())
+            };
+            let expected = [
+                profile.five_bit[((word >> 11) & 31) as usize],
+                profile.six_bit[((word >> 5) & 63) as usize],
+                profile.five_bit[(word & 31) as usize],
+                255,
+            ];
+            assert_eq!(*got, expected, "{shader:?}, source index {i}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn indexed_shp_pages_draw_the_pixels_their_rgba_pages_drew() {
+    // The probe page through each SHP shader: once from the RGBA that
+    // `ShpFile::frame_to_rgba` converts its frame to, once from its indices
+    // and palette row. The row sits behind a decoy row, so the row selection
+    // is exercised. The precomposed path and a native palette conversion must
+    // both agree pixel for pixel, holes included. Index 204 holds raw 63,0,63
+    // (252,0,252), as retail UNITTEM.PAL does; no converter keys it
+    // (ConvertClass 0x0048E740 -> 0x004BBB00), so both paths draw it.
+    const MAGENTA: u8 = 204;
+    let gpu = Gpu::new();
+    let probe = super::sprite_atlas::palette_probe_page(
+        &crate::assets::pal_file::Palette::from_rgb(|index| {
+            if index == MAGENTA {
+                [252, 0, 252]
+            } else {
+                super::sprite_atlas::native_probe_rgb(index)
+            }
+        }),
+    );
+    let magenta_pixel = (probe.size[0] + 3 + u32::from(MAGENTA)) as usize;
+    assert_eq!(probe.indices[magenta_pixel], MAGENTA);
+    let rows = [vec![255; 1024], probe.palette_row.clone()].concat();
+    let fixture = super::palette_light::native_fixtures()
+        .into_iter()
+        .find(|f| f.house && f.rows == 53 && f.rgb == [992, 768, 512])
+        .unwrap();
+    for shader in [Shader::Batch, Shader::SpriteRead, Shader::SpriteWrite] {
+        for palette_light in [
+            super::palette_light::PaletteLight::default(),
+            super::palette_light::PaletteLight::new(fixture.rgb, 53, 1000, true),
+        ] {
+            let mut rgba = Layer::solid(shader, RED, 0.0);
+            rgba.rgba = probe.rgba.clone();
+            rgba.indices = probe.indices.clone();
+            rgba.source_size = probe.size;
+            rgba.z_bytes = vec![0; (probe.size[0] * probe.size[1]) as usize];
+            rgba.instance.size = probe.size.map(|v| v as f32);
+            rgba.instance.palette_light = palette_light;
+            let mut indexed = rgba.clone();
+            indexed.palette_rows = Some(rows.clone());
+            indexed.instance.source_palette = 2;
+            let drawn = gpu.render_sized(&[indexed], probe.size);
+            assert_eq!(
+                drawn,
+                gpu.render_sized(&[rgba], probe.size),
+                "{shader:?}, {palette_light:?}"
+            );
+            let magenta = drawn[magenta_pixel];
+            assert!(
+                magenta[0] > 0 && magenta[2] > 0,
+                "{shader:?}, {palette_light:?}: index {MAGENTA} drew {magenta:?}"
+            );
+        }
+    }
+}
+
+/// Offscreen consumer seam for app-layer tests of production lighting inputs.
+/// Uses the ordinary terrain WGSL and real TMP pixels; no CPU color substitute.
+pub fn render_terrain_lighting_probe(
+    tile: &crate::map::theater::TileImage,
+    instance: SpriteInstance,
+) -> Vec<[u8; 4]> {
+    let layer = Layer {
+        shader: Shader::Terrain,
+        instance,
+        rgba: tile.rgba.clone(),
+        z_bytes: tile.depth.clone(),
+        source_size: [tile.width, tile.height],
+        indices: Vec::new(),
+        skip_rows: Vec::new(),
+        palette_override: None,
+        palette_rows: None,
+    };
+    Gpu::new().render_sized(&[layer], [tile.width, tile.height])
+}

@@ -1,0 +1,1493 @@
+//! In-battle multiplayer chat: the key pre-hook `0x0055E420` that Process_Command
+//! (`0x0055DEE0`) calls first, the chat mask `0xA8D108[8]` that dialog 0x73's
+//! chat boxes write, and the chat packet `0x0C`'s send and receive.
+//!
+//! The MessageList edit itself is `ui::messages`. A send queues
+//! [`NetworkSendRequest::Chat`](crate::app::match_runtime::session::NetworkSendRequest),
+//! which `lan_service`'s match-request drain sends as packet `0x0C`; a
+//! received `0x0C` comes through `lan_service`'s global demux to
+//! [`receive_packet`].
+//!
+//! With an own beacon selected, the same three keys open a hidden beacon
+//! edit instead (`0x0055E4F0..0x0055E5F8`): the typed text, with a `_`
+//! cursor, is written into the selected beacon's label as it changes
+//! (`0x0055E642..0x0055E734`) and Enter sends it as the label
+//! (`0x0055E77B..0x0055E7AE`), not as a line. VERA also writes the label
+//! after committed input-method text; native's head loop
+//! (`0x0055E42C..0x0055E465`) leaves that to the next key.
+//!
+//! RESIDUAL: WOL's chat commands, which take a line before the send block
+//! (page `0x0078A6B0`, online `0x0078A470`, reply `0x0078A8F0`), and its relay
+//! mask (`0x0055F056`) are WOL backend. Reply also takes a line that starts
+//! with `TXT_REPLY_COMMAND_SHORT`; a port must leave VERA's `/pause` and
+//! `/resume` lines ([`pause_command`]) to the send block, which sends them like
+//! any line before they ask for the shared pause. Typed text arrives as the
+//! key event's text, every UTF-16 unit of it, and input-method text through
+//! [`commit_text`]. Native WM_CHAR delivers one ANSI byte per character
+//! (`0x0054F56C`), and Shift/Ctrl+Backspace delete twice or append `0x7F`
+//! there; VERA deletes once.
+//!
+//! ## Dependency rules
+//! - `Layer::Messages`: may depend on `Leaf`, `Match`, `Services`, `Render`,
+//!   `Ui`, `Audio`, `I18n` and simulation/rules crates; never `Input`,
+//!   `Presentation`, `Menus`, `Pages`, `Navigation`, or `Entry`.
+
+use crate::app::input::messages::{MatchMessagesState, MessageCtx};
+use crate::app::match_runtime::beacons::{self, BeaconManager, BeaconTarget};
+use crate::app::match_runtime::session::{MatchSession, SessionMode};
+use crate::app::match_runtime::sim_host::SimHost;
+use crate::app::strings::Strings;
+use crate::app::types::{ImeState, ImeTarget, InGameKeyEdge};
+use crate::app::ui_sound::{UiSound, UiSounds};
+use crate::sim::intern::InternedId;
+use crate::sim::skirmish_cheats::SkirmishCheat;
+use crate::ui::messages::{EditInput, EditKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+/// Plain-data side effects produced by a pure in-match chat step
+/// (`Layer::Messages`) for higher layers (`Entry`) to apply.
+#[derive(Debug, Default)]
+pub struct ChatEffects {
+    pub sounds: UiSounds,
+    /// Radar events from beacon label broadcasts (`(rx, ry)`).
+    pub radar_events: Vec<(u16, u16)>,
+    /// Whole-line `/pause` (`true`) or `/resume` (`false`) commands typed in
+    /// network chat, for `pause_menu::chat_command`.
+    pub pause_commands: Vec<bool>,
+    /// Offline skirmish slash commands to execute (e.g. `/money 10000`, `/spawn ...`).
+    pub skirmish_commands: Vec<String>,
+    /// True when opening skirmish chat or pressing Esc with a skirmish spawn
+    /// armed should cancel the armed spawn order.
+    pub cancel_skirmish_spawn: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SpawnOrder {
+    type_id: String,
+    count: u16,
+    target_house: Option<String>,
+    target_label: Option<String>,
+}
+
+impl SpawnOrder {
+    pub fn new(type_id: String, count: u16) -> Self {
+        Self {
+            type_id,
+            count,
+            target_house: None,
+            target_label: None,
+        }
+    }
+
+    pub fn new_for_house(
+        type_id: String,
+        count: u16,
+        target_house: Option<String>,
+        target_label: Option<String>,
+    ) -> Self {
+        Self {
+            type_id,
+            count,
+            target_house,
+            target_label,
+        }
+    }
+
+    pub fn type_id(&self) -> &str {
+        &self.type_id
+    }
+
+    pub fn count(&self) -> u16 {
+        self.count
+    }
+
+    pub fn target_house(&self) -> Option<&str> {
+        self.target_house.as_deref()
+    }
+
+    pub fn target_label(&self) -> Option<&str> {
+        self.target_label.as_deref()
+    }
+}
+
+/// Armed map-spawn cancellation via `Escape` applies in both offline Skirmish
+/// and offline Campaign (where the Cheat Panel can arm map spawns).
+pub fn spawn_cancel_allowed(
+    mode: SessionMode,
+    replay_playback: bool,
+    frame_stopped: bool,
+    paused: bool,
+    campaign_locked: bool,
+    outcome_wait_pending: bool,
+) -> bool {
+    matches!(mode, SessionMode::Skirmish | SessionMode::Campaign)
+        && !replay_playback
+        && !frame_stopped
+        && !paused
+        && !campaign_locked
+        && !outcome_wait_pending
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SkirmishCommand {
+    Help,
+    TogglePanel,
+    Apply(SkirmishCheat),
+    Place(SpawnOrder),
+}
+
+pub fn parse_skirmish_command(line: &str) -> Result<SkirmishCommand, &'static str> {
+    const USAGE: &str = "VERA:CheatUsage";
+    let mut words = line.split_ascii_whitespace();
+    let name = words
+        .next()
+        .and_then(|word| word.strip_prefix('/'))
+        .ok_or(USAGE)?;
+    let command = if name.eq_ignore_ascii_case("help") {
+        SkirmishCommand::Help
+    } else if name.eq_ignore_ascii_case("cheats") || name.eq_ignore_ascii_case("cheat") {
+        SkirmishCommand::TogglePanel
+    } else if name.eq_ignore_ascii_case("spysat") {
+        SkirmishCommand::Apply(SkirmishCheat::SpySat)
+    } else if name.eq_ignore_ascii_case("money") {
+        SkirmishCommand::Apply(SkirmishCheat::Money(
+            words.next().and_then(|n| n.parse().ok()).ok_or(USAGE)?,
+        ))
+    } else if name.eq_ignore_ascii_case("spawn") || name.eq_ignore_ascii_case("rhino") {
+        let type_id = if name.eq_ignore_ascii_case("rhino") {
+            "HTNK"
+        } else {
+            words.next().ok_or(USAGE)?
+        };
+        let count = words.next().and_then(|n| n.parse().ok()).ok_or(USAGE)?;
+        SkirmishCommand::Place(SpawnOrder::new(type_id.to_owned(), count))
+    } else {
+        return Err(USAGE);
+    };
+    if words.next().is_some() {
+        return Err(USAGE);
+    }
+    Ok(command)
+}
+
+/// `[0xABCE18]`: who the open line goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatTarget {
+    #[default]
+    None,
+    /// Local messages and cheat commands in an offline skirmish.
+    Skirmish,
+    /// 1, Enter: the Houses whose chat-mask byte is set.
+    Listeners,
+    /// 2, Backspace or Home: allies.
+    Allies,
+    /// 3, `\` or End: everyone.
+    All,
+}
+
+/// The chat target and the chat mask. Init_Game (`0x0052CAC8`) and
+/// Post_Map_Init (`0x00686B08`) set every mask byte, so a new scenario
+/// starts from `default()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatState {
+    target: ChatTarget,
+    /// Indexed by House array index. Dialog 0x73 writes it (`0x006582C3`);
+    /// the local player's own byte is never written there.
+    muted: std::collections::BTreeSet<usize>,
+    /// Locks the kind of the full line when the editor starts emitting chunks.
+    overflow: Option<LineKind>,
+}
+
+impl Default for ChatState {
+    fn default() -> Self {
+        Self {
+            target: ChatTarget::None,
+            muted: Default::default(),
+            overflow: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineKind {
+    Message,
+    Command,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SkirmishPost {
+    Message(String),
+    Command(String),
+    CommandTooLong,
+}
+
+impl ChatState {
+    /// The first chunk determines whether this whole input is chat or a slash
+    /// command. An overflowing command cannot execute from a partial line.
+    fn skirmish_post(&mut self, result: EditInput) -> Option<SkirmishPost> {
+        let (line, more) = match result {
+            EditInput::Sent(line) => (line, false),
+            EditInput::Overflowed(line) => (line, true),
+            EditInput::Ended => {
+                self.target = ChatTarget::None;
+                self.overflow = None;
+                return None;
+            }
+            _ => return None,
+        };
+        let previous = self.overflow;
+        let kind = previous.unwrap_or_else(|| {
+            if line.trim_start().starts_with('/') {
+                LineKind::Command
+            } else {
+                LineKind::Message
+            }
+        });
+        self.overflow = more.then_some(kind);
+        if !more {
+            self.target = ChatTarget::None;
+        }
+        match kind {
+            LineKind::Message => Some(SkirmishPost::Message(line)),
+            LineKind::Command if more => None,
+            LineKind::Command if previous.is_some() => Some(SkirmishPost::CommandTooLong),
+            LineKind::Command => Some(SkirmishPost::Command(line)),
+        }
+    }
+
+    pub fn listens(&self, house_index: usize) -> bool {
+        // VERA extends the native eight-byte mask to actual House indices,
+        // including player Houses after Neutral/Special in a large roster.
+        !self.muted.contains(&house_index)
+    }
+
+    /// A chat box click: the byte takes the box's new check state
+    /// (`HIWORD(wParam) == 1`, `0x00658294..0x006582C3`).
+    pub fn set_listens(&mut self, house_index: usize, listens: bool) {
+        if listens {
+            self.muted.remove(&house_index);
+        } else {
+            self.muted.insert(house_index);
+        }
+    }
+
+    /// MPlayer_Defeated's local branch (`0x004FC23E`) sets every byte.
+    pub fn local_player_defeated(&mut self) {
+        self.muted.clear();
+    }
+}
+
+/// KeyToASCII `0x0054F450` for the three keys that open the edit: Enter
+/// `0x0D`, Backspace or Home `8` and `\` or End `0x5C`. Home and End map
+/// before any modifier is read; for the others ToAscii gives a control
+/// character with Ctrl held, unless Alt is held too (AltGr).
+fn start_target(logical: &Key, ctrl: bool, alt: bool) -> Option<ChatTarget> {
+    match logical {
+        Key::Named(NamedKey::Home) => Some(ChatTarget::Allies),
+        Key::Named(NamedKey::End) => Some(ChatTarget::All),
+        _ if ctrl && !alt => None,
+        Key::Named(NamedKey::Enter) => Some(ChatTarget::Listeners),
+        Key::Named(NamedKey::Backspace) => Some(ChatTarget::Allies),
+        Key::Character(text) if text.as_str() == "\\" => Some(ChatTarget::All),
+        _ => None,
+    }
+}
+
+/// The plain chat keys in Skirmish. Modified keys remain available to hotkey bindings.
+fn opens_skirmish_chat(key: &Key, modifiers: ModifiersState) -> bool {
+    modifiers.is_empty() && matches!(key, Key::Named(NamedKey::Enter | NamedKey::Backspace))
+}
+
+/// The keys one press feeds Input `0x005D4510`. The window procedure drops
+/// key-down repeats (`0x0054F81D`, lParam bit 30) but not WM_CHAR repeats,
+/// so held Backspace and held characters repeat while Enter, Escape, Home
+/// and End do not. The keyboard map `0x0054F530` turns Home into a delete
+/// and End into `\`; a raw VK_BACK deletes nothing, its WM_CHAR does.
+fn edit_keys(edge: &InGameKeyEdge<'_>) -> Vec<EditKey> {
+    let once = |key| if edge.repeat { Vec::new() } else { vec![key] };
+    match edge.logical {
+        Key::Named(NamedKey::Enter) => once(EditKey::Enter),
+        Key::Named(NamedKey::Escape) => once(EditKey::Escape),
+        Key::Named(NamedKey::Home) => once(EditKey::Delete),
+        Key::Named(NamedKey::End) => once(EditKey::Unit(u16::from(b'\\'))),
+        Key::Named(NamedKey::Backspace) => vec![EditKey::Delete],
+        _ => edge
+            .text
+            .map(|text| text.encode_utf16().map(EditKey::Unit).collect())
+            .unwrap_or_else(|| vec![EditKey::Other]),
+    }
+}
+
+/// The pre-hook for one in-game key edge. True when the key is consumed:
+/// it opened the edit, or an edit is open (Input zeroes every key's slot).
+pub fn key_edge(
+    ctx: &mut MessageCtx<'_>,
+    session: &mut MatchSession,
+    beacons: &mut BeaconManager,
+    ime: &ImeState,
+    strings: &Strings,
+    session_mode: SessionMode,
+    modifiers: ModifiersState,
+    skirmish_available: bool,
+    spawn_cancel_available: bool,
+    skirmish_cheats_enabled: bool,
+    skirmish_spawn_armed: bool,
+    edge: &InGameKeyEdge<'_>,
+    effects: &mut ChatEffects,
+) -> bool {
+    let list = ctx.messages.list();
+    if !list.editing() {
+        if !edge.state.is_pressed() || edge.repeat {
+            return false;
+        }
+        if !session_mode.is_network() {
+            if edge.logical == &Key::Named(NamedKey::Escape)
+                && spawn_cancel_available
+                && skirmish_spawn_armed
+            {
+                effects.cancel_skirmish_spawn = true;
+                return true;
+            }
+            if opens_skirmish_chat(edge.logical, modifiers) && skirmish_available {
+                return open_edit(ctx, session, strings, ChatTarget::Skirmish, effects);
+            }
+            if edge.text == Some("/")
+                && !modifiers.super_key()
+                && skirmish_cheats_enabled
+                && skirmish_available
+            {
+                let (list, chat) = ctx.messages.list_and_chat_mut();
+                if list.add_edit("", [1.0; 3], true) {
+                    chat.target = ChatTarget::Skirmish;
+                    chat.overflow = None;
+                    effects.cancel_skirmish_spawn = true;
+                    apply_input(
+                        ctx,
+                        session,
+                        beacons,
+                        ime,
+                        strings,
+                        session_mode,
+                        EditKey::Unit(u16::from(b'/')),
+                        effects,
+                    );
+                    return true;
+                }
+            }
+            return false;
+        }
+        let Some(target) = start_target(edge.logical, modifiers.control_key(), modifiers.alt_key())
+        else {
+            return false;
+        };
+        // 0x0055E4E2: PlayerPtr's selected beacon picks the branch.
+        if beacons::own_selected(beacons, ctx.sim_runtime) {
+            return open_beacon_edit(ctx, session, beacons, strings, session_mode, effects);
+        }
+        return open_edit(ctx, session, strings, target, effects);
+    }
+    if !edge.state.is_pressed() {
+        return true;
+    }
+    for key in edit_keys(edge) {
+        apply_input(
+            ctx,
+            session,
+            beacons,
+            ime,
+            strings,
+            session_mode,
+            key,
+            effects,
+        );
+    }
+    true
+}
+
+/// The pre-hook's head (`0x0055E42C..0x0055E465`): every unit queued from
+/// WM_IME_CHAR at `0xB730EC` goes to Input before the frame's key.
+pub fn commit_text(
+    ctx: &mut MessageCtx<'_>,
+    session: &mut MatchSession,
+    beacons: &mut BeaconManager,
+    ime: &ImeState,
+    strings: &Strings,
+    session_mode: SessionMode,
+    text: &str,
+    effects: &mut ChatEffects,
+) {
+    if !ctx.messages.editing() {
+        return;
+    }
+    for unit in text.encode_utf16() {
+        apply_input(
+            ctx,
+            session,
+            beacons,
+            ime,
+            strings,
+            session_mode,
+            EditKey::Unit(unit),
+            effects,
+        );
+    }
+    // VERA: the label shows the committed text now (see the module notes).
+    if ctx.messages.chat().target != ChatTarget::Skirmish
+        && beacons::own_selected(beacons, ctx.sim_runtime)
+    {
+        follow_label(
+            ime,
+            ctx.messages,
+            beacons,
+            ctx.sim_runtime,
+            session,
+            session_mode,
+            None,
+            &mut effects.radar_events,
+        );
+    }
+}
+
+/// The pre-hook's composition test `[0x00B7356C]` (`0x0055E671`): while an
+/// input-method composition is open, the selected beacon's label follows
+/// the line and the composition.
+pub fn composition_changed(
+    ime: &ImeState,
+    messages: &mut MatchMessagesState,
+    beacons: &mut BeaconManager,
+    sim_runtime: &SimHost,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    radar_events: &mut Vec<(u16, u16)>,
+) {
+    if messages.chat().target != ChatTarget::Skirmish
+        && messages.editing()
+        && composition(ime).is_some()
+    {
+        follow_label(
+            ime,
+            messages,
+            beacons,
+            sim_runtime,
+            session,
+            session_mode,
+            None,
+            radar_events,
+        );
+    }
+}
+
+/// The open composition `0x00B73318` the label appends.
+fn composition(ime: &ImeState) -> Option<Vec<u16>> {
+    ime.composition(ImeTarget::InGameChat)
+        .map(|(units, _)| units.to_vec())
+}
+
+/// `0x0055E6B3..0x0055E734`: GetEditBuffer, then the composition and `_`,
+/// written into the first selected beacon without sending it. `typed`
+/// stands in for the list's buffer once Input has ended the edit.
+fn follow_label(
+    ime: &ImeState,
+    messages: &mut MatchMessagesState,
+    beacons: &mut BeaconManager,
+    sim_runtime: &SimHost,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    typed: Option<Vec<u16>>,
+    radar_events: &mut Vec<(u16, u16)>,
+) {
+    let mut text = typed
+        .or_else(|| {
+            let list = messages.list();
+            list.edit_typed().map(<[u16]>::to_vec)
+        })
+        .unwrap_or_default();
+    text.extend(composition(ime).unwrap_or_default());
+    text.push(u16::from(b'_'));
+    edit_beacon_and_apply(
+        beacons,
+        sim_runtime,
+        session,
+        session_mode,
+        Some(&text),
+        BeaconTarget::Selected,
+        false,
+        radar_events,
+    );
+}
+
+fn edit_beacon_and_apply(
+    beacons: &mut BeaconManager,
+    sim_runtime: &SimHost,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    text: Option<&[u16]>,
+    target: BeaconTarget,
+    broadcast: bool,
+    radar_events: &mut Vec<(u16, u16)>,
+) {
+    let effects = beacons::edit_beacon_message(
+        beacons,
+        sim_runtime,
+        session,
+        session_mode,
+        text,
+        target,
+        broadcast,
+    );
+    if let Some(((rx, ry), _)) = effects.radar_event {
+        radar_events.push((rx, ry));
+    }
+}
+
+/// A right press or release (key 2 or `0x802`) ends an open edit; the game
+/// still handles the click.
+pub fn right_button(
+    ctx: &mut MessageCtx<'_>,
+    session: &mut MatchSession,
+    beacons: &mut BeaconManager,
+    ime: &ImeState,
+    strings: &Strings,
+    session_mode: SessionMode,
+    effects: &mut ChatEffects,
+) {
+    // Android: the long press that opened this edit also carries the mapper's
+    // right click, which would end it at once.
+    #[cfg(target_os = "android")]
+    if ctx.messages.touch_opened_recently() {
+        return;
+    }
+    if ctx.messages.editing() {
+        apply_input(
+            ctx,
+            session,
+            beacons,
+            ime,
+            strings,
+            session_mode,
+            EditKey::RightClick,
+            effects,
+        );
+    }
+}
+
+/// Android: the message lane's long press opens the chat as Enter does: the
+/// Skirmish target in an offline skirmish (which also cancels a pending spawn
+/// order), the listeners otherwise. The browser's touch HUD opens it the
+/// same way for the line it sends ([`send_line`]). Returns whether the edit
+/// opened.
+#[cfg(any(
+    target_os = "android",
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+))]
+pub fn open_touch_edit(
+    ctx: &mut MessageCtx<'_>,
+    session: &MatchSession,
+    strings: &Strings,
+    skirmish_available: bool,
+    effects: &mut ChatEffects,
+) -> bool {
+    if ctx.messages.editing() {
+        return false;
+    }
+    // Enter's own choice: plain Enter in a skirmish session is the Skirmish
+    // chat (`opens_skirmish_chat`), so a long press must not pick a target the
+    // keyboard would not, or a pending spawn order survives it.
+    let target = if skirmish_available {
+        ChatTarget::Skirmish
+    } else {
+        ChatTarget::Listeners
+    };
+    let opened = open_edit(ctx, session, strings, target, effects);
+    #[cfg(target_os = "android")]
+    if opened {
+        ctx.messages.mark_touch_opened();
+    }
+    opened
+}
+
+/// The browser touch HUD's chat: a whole line from the page's own text box
+/// (the phone's keyboard and input methods are the page's), sent as Enter
+/// sends the edit.
+#[cfg(any(
+    target_os = "android",
+    all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")
+))]
+pub fn send_line(
+    ctx: &mut MessageCtx<'_>,
+    session: &mut MatchSession,
+    beacons: &mut BeaconManager,
+    ime: &ImeState,
+    strings: &Strings,
+    session_mode: SessionMode,
+    skirmish_available: bool,
+    text: &str,
+    effects: &mut ChatEffects,
+) {
+    let editing = ctx.messages.editing();
+    if text.trim().is_empty()
+        || (!editing && !open_touch_edit(ctx, session, strings, skirmish_available, effects))
+    {
+        return;
+    }
+    commit_text(
+        ctx,
+        session,
+        beacons,
+        ime,
+        strings,
+        session_mode,
+        text,
+        effects,
+    );
+    apply_input(
+        ctx,
+        session,
+        beacons,
+        ime,
+        strings,
+        session_mode,
+        EditKey::Enter,
+        effects,
+    );
+}
+
+/// Android: one Backspace in the open chat edit.
+#[cfg(target_os = "android")]
+pub fn backspace(
+    ctx: &mut MessageCtx<'_>,
+    session: &mut MatchSession,
+    beacons: &mut BeaconManager,
+    ime: &ImeState,
+    strings: &Strings,
+    session_mode: SessionMode,
+    effects: &mut ChatEffects,
+) {
+    if ctx.messages.editing() {
+        apply_input(
+            ctx,
+            session,
+            beacons,
+            ime,
+            strings,
+            session_mode,
+            EditKey::Delete,
+            effects,
+        );
+    }
+}
+
+/// Android: a tap on the message lane while the edit is open sends it, as
+/// Enter does; returns whether it did.
+#[cfg(target_os = "android")]
+pub fn send_touch(
+    ctx: &mut MessageCtx<'_>,
+    session: &mut MatchSession,
+    beacons: &mut BeaconManager,
+    ime: &ImeState,
+    strings: &Strings,
+    session_mode: SessionMode,
+    effects: &mut ChatEffects,
+) -> bool {
+    if !ctx.messages.editing() {
+        return false;
+    }
+    apply_input(
+        ctx,
+        session,
+        beacons,
+        ime,
+        strings,
+        session_mode,
+        EditKey::Enter,
+        effects,
+    );
+    true
+}
+
+/// The chat branch `0x0055E519..0x0055E5B4`: the prefix is `TXT_FROM` with
+/// the player's House UI name, in the player's colour; overflow is on and
+/// no sound plays. The cursor character 0 draws no caret.
+fn open_edit(
+    ctx: &mut MessageCtx<'_>,
+    session: &MatchSession,
+    strings: &Strings,
+    target: ChatTarget,
+    effects: &mut ChatEffects,
+) -> bool {
+    let Some(local) = local_house(ctx.sim_runtime) else {
+        return false;
+    };
+    // VERA shared control: a shared House's player writes under its own name.
+    let Some(name) = crate::app::match_runtime::network_match::local_source(session)
+        .and_then(|source| {
+            crate::app::match_runtime::network_match::shared_house_player_name(session, source)
+        })
+        .or_else(|| {
+            crate::app::match_protocol::house_ui::house_ui_name(
+                ctx.sim_runtime,
+                ctx.rules,
+                strings,
+                local,
+            )
+        })
+    else {
+        return false;
+    };
+    let template = strings.text("TXT_FROM");
+    let prefix = crate::assets::csf_file::format_csf(
+        &template,
+        &[crate::assets::csf_file::CsfArg::Str(&name)],
+    );
+    let rgb = crate::app::input::messages::player_line_rgb(
+        ctx.sim_runtime,
+        ctx.house_colors,
+        ctx.rules,
+        local,
+    );
+    let (list, chat) = ctx.messages.list_and_chat_mut();
+    if list.add_edit(&prefix, rgb, true) {
+        chat.target = target;
+        chat.overflow = None;
+        if target == ChatTarget::Skirmish {
+            effects.cancel_skirmish_spawn = true;
+        }
+    }
+    true
+}
+
+/// The beacon branch `0x0055E4F0..0x0055E5F8`: a `TXT_BEACON_MESSAGE` edit
+/// in the player's colour, hidden (`0x0055E5C1`), without overflow
+/// (`0x0055E5CA`) and with the chat target untouched; the selected beacon's
+/// label becomes the bare cursor.
+fn open_beacon_edit(
+    ctx: &mut MessageCtx<'_>,
+    session: &mut MatchSession,
+    beacons: &mut BeaconManager,
+    strings: &Strings,
+    session_mode: SessionMode,
+    effects: &mut ChatEffects,
+) -> bool {
+    let Some(local) = local_house(ctx.sim_runtime) else {
+        return false;
+    };
+    let prefix = strings.text("TXT_BEACON_MESSAGE");
+    let rgb = crate::app::input::messages::player_line_rgb(
+        ctx.sim_runtime,
+        ctx.house_colors,
+        ctx.rules,
+        local,
+    );
+    let list = ctx.messages.list_mut();
+    if list.add_edit(&prefix, rgb, false) {
+        list.hide_edit();
+    }
+    let cursor = [u16::from(b'_')];
+    edit_beacon_and_apply(
+        beacons,
+        ctx.sim_runtime,
+        session,
+        session_mode,
+        Some(&cursor),
+        BeaconTarget::Selected,
+        false,
+        &mut effects.radar_events,
+    );
+    true
+}
+
+fn apply_input(
+    ctx: &mut MessageCtx<'_>,
+    session: &mut MatchSession,
+    beacons: &mut BeaconManager,
+    ime: &ImeState,
+    strings: &Strings,
+    session_mode: SessionMode,
+    key: EditKey,
+    effects: &mut ChatEffects,
+) {
+    // GetEditBuffer 0x005D4400 reads the list's own buffer, which keeps the
+    // last text after Input ends the edit.
+    let before = ctx
+        .messages
+        .list()
+        .edit_typed()
+        .map(<[u16]>::to_vec)
+        .unwrap_or_default();
+    let font = ctx.bit_font;
+    let (list, chat) = ctx.messages.list_and_chat_mut();
+    let result = list.input(key, &|text| font.text_width(text) as i32);
+    if chat.target == ChatTarget::Skirmish {
+        match chat.skirmish_post(result) {
+            Some(SkirmishPost::Message(text)) => {
+                if let Some(local) = local_house(ctx.sim_runtime)
+                    && let Some(name) = crate::app::match_protocol::house_ui::house_ui_name(
+                        ctx.sim_runtime,
+                        ctx.rules,
+                        strings,
+                        local,
+                    )
+                {
+                    let rgb = crate::app::input::messages::player_line_rgb(
+                        ctx.sim_runtime,
+                        ctx.house_colors,
+                        ctx.rules,
+                        local,
+                    );
+                    crate::app::input::messages::post_chat_line(
+                        ctx,
+                        &mut effects.sounds,
+                        &name,
+                        &text,
+                        rgb,
+                    );
+                }
+            }
+            Some(SkirmishPost::Command(line)) => {
+                effects.skirmish_commands.push(line);
+            }
+            Some(SkirmishPost::CommandTooLong) => {
+                crate::app::input::messages::post_selection_navigation_text(
+                    ctx,
+                    &crate::i18n::tr("VERA:CheatTooLong"),
+                );
+            }
+            None => {}
+        }
+        return;
+    }
+    let typed = match &result {
+        EditInput::Sent(text) => text.encode_utf16().collect(),
+        _ => ctx
+            .messages
+            .list()
+            .edit_typed()
+            .map_or(before, <[u16]>::to_vec),
+    };
+    // 0x0055E642..0x0055E734: result 1 with an own beacon selected, results
+    // 2 and 4 and an open composition update the first selected beacon;
+    // Escape clears and sends its label instead.
+    let own = beacons::own_selected(beacons, ctx.sim_runtime);
+    if (own && result == EditInput::Typed)
+        || matches!(
+            result,
+            EditInput::Deleted | EditInput::Ended | EditInput::Overflowed(_)
+        )
+        || composition(ime).is_some()
+    {
+        if key == EditKey::Escape {
+            edit_beacon_and_apply(
+                beacons,
+                ctx.sim_runtime,
+                session,
+                session_mode,
+                None,
+                BeaconTarget::Selected,
+                true,
+                &mut effects.radar_events,
+            );
+        } else {
+            follow_label(
+                ime,
+                ctx.messages,
+                beacons,
+                ctx.sim_runtime,
+                session,
+                session_mode,
+                Some(typed.clone()),
+                &mut effects.radar_events,
+            );
+        }
+    }
+    // 0x0055E77B..0x0055E7AE: results 3 and 4 with an own beacon selected
+    // send the buffer as its label, and no line.
+    if matches!(result, EditInput::Sent(_) | EditInput::Overflowed(_)) && own {
+        edit_beacon_and_apply(
+            beacons,
+            ctx.sim_runtime,
+            session,
+            session_mode,
+            Some(&typed),
+            BeaconTarget::Selected,
+            true,
+            &mut effects.radar_events,
+        );
+        if matches!(result, EditInput::Sent(_)) {
+            ctx.messages.chat_mut().target = ChatTarget::None;
+        }
+        return;
+    }
+    match result {
+        EditInput::Ended if key == EditKey::Escape => {
+            ctx.messages.chat_mut().target = ChatTarget::None;
+        }
+        EditInput::Sent(text) => {
+            let target = ctx.messages.chat().target;
+            let whole_line = ctx.messages.chat().overflow.is_none();
+            // The line goes to its recipients like any other, so a `/pause`
+            // or `/resume` line tells them who asked before it asks.
+            send(
+                ctx,
+                session,
+                session_mode,
+                strings,
+                &mut effects.sounds,
+                target,
+                &text,
+            );
+            if let Some(want) = pause_command(&text).filter(|_| whole_line) {
+                effects.pause_commands.push(want);
+            }
+            // 0x0055F1BD: result 3 clears the target.
+            ctx.messages.chat_mut().target = ChatTarget::None;
+        }
+        EditInput::Overflowed(chunk) => {
+            ctx.messages.chat_mut().overflow = Some(LineKind::Message);
+            let target = ctx.messages.chat().target;
+            send(
+                ctx,
+                session,
+                session_mode,
+                strings,
+                &mut effects.sounds,
+                target,
+                &chunk,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// VERA: a typed line that is only `/pause` or `/resume`, ASCII
+/// case-insensitively, also asks for the shared pause (true) or its end,
+/// after it is sent as chat like any other line.
+fn pause_command(line: &str) -> Option<bool> {
+    let word = line.trim_matches(' ');
+    if word.eq_ignore_ascii_case("/pause") {
+        Some(true)
+    } else if word.eq_ignore_ascii_case("/resume") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// VERA: a line this game sends to everyone by itself, sent and echoed like
+/// a typed one: the caught-up line (`network_match::post_caught_up`).
+pub fn send_to_all(
+    ctx: &mut MessageCtx<'_>,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+    text: &str,
+) {
+    send(
+        ctx,
+        session,
+        session_mode,
+        strings,
+        sounds,
+        ChatTarget::All,
+        text,
+    );
+}
+
+/// A private transcript per sending endpoint. The desktop merges them at
+/// replay close only, never routing a team line through another player's view.
+pub fn record_harness_chat(
+    session: &MatchSession,
+    host: &SimHost,
+    target: ChatTarget,
+    recipients: &[usize],
+    text: &str,
+) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("VERA20K_HARNESS_TRANSCRIPT") else {
+        return;
+    };
+    let Some(rt) = host.runtime() else { return };
+    let Some(source) = crate::app::match_runtime::network_match::local_source(session) else {
+        return;
+    };
+    let Some(setup) = session.network_setup() else {
+        return;
+    };
+    let seat = |n: usize| {
+        setup
+            .humans
+            .get(n)
+            .map(|p| u16::from(p.house_source_order(n)) + 1)
+    };
+    let channel = match target {
+        ChatTarget::Allies => "team",
+        ChatTarget::All => "all",
+        _ => "listeners",
+    };
+    let event = serde_json::json!({"tick":rt.simulation.session().tick(),"channel":channel,
+        "sender":crate::app::match_runtime::network_match::participant_name(session,source),
+        "sender_seat":seat(source),"recipient_seats":recipients.iter().copied().filter_map(seat).collect::<Vec<_>>(),
+        "text":text.trim_end(),"sent_ms":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()});
+    if let Err(error) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| writeln!(f, "{event}"))
+    {
+        log::warn!("Cannot record local chat: {error}");
+    }
+}
+
+/// The send block `0x0055EDBF..0x0055F110` for results 3 and 4.
+fn send(
+    ctx: &mut MessageCtx<'_>,
+    session: &mut MatchSession,
+    session_mode: SessionMode,
+    strings: &Strings,
+    sounds: &mut UiSounds,
+    target: ChatTarget,
+    text: &str,
+) {
+    if !session_mode.is_network() {
+        return;
+    }
+    let Some(local) = local_house(ctx.sim_runtime) else {
+        return;
+    };
+    let Some((recipients, refused)) =
+        route(session, ctx.sim_runtime, ctx.messages.chat(), local, target)
+    else {
+        return;
+    };
+    if refused {
+        crate::app::input::messages::post_observer_refusal(ctx, strings, sounds);
+        ctx.messages.chat_mut().target = ChatTarget::None;
+    } else if !recipients.is_empty() {
+        record_harness_chat(session, ctx.sim_runtime, target, &recipients, text);
+        session.request_chat(recipients, text.to_owned());
+    }
+    // 0x0055F0A8..0x0055F104: the local echo under the node name, sent or not.
+    let name = crate::app::match_runtime::network_match::local_source(session)
+        .map(|source| crate::app::match_runtime::network_match::participant_name(session, source))
+        .unwrap_or_default();
+    let rgb = crate::app::input::messages::player_line_rgb(
+        ctx.sim_runtime,
+        ctx.house_colors,
+        ctx.rules,
+        local,
+    );
+    crate::app::input::messages::post_chat_line(ctx, sounds, &name, text, rgb);
+}
+
+/// The observer gate `0x0055EE60..0x0055EF32` and the recipients
+/// `0x0055EF38..0x0055F04E`. Returns the participants that get the packet
+/// and whether the gate refused the line: once the local player is out
+/// (Session+0x300), a Listeners or Allies line with any Multiplay House
+/// outside it is not sent. Each Multiplay House inside the target gets the
+/// packet on the connection whose name equals its UI name; VERA's
+/// participant-to-House map stands in for that match. AI Houses and the
+/// local House have no connection.
+pub fn route(
+    session: &crate::app::match_runtime::session::MatchSession,
+    sim_runtime: &SimHost,
+    chat: &ChatState,
+    local: InternedId,
+    target: ChatTarget,
+) -> Option<(Vec<usize>, bool)> {
+    let runtime = sim_runtime.runtime()?;
+    let sim = &runtime.simulation;
+    let rules = &runtime.resources.rules;
+    let connected = session.network_connected_source_indices();
+    let local_source = crate::app::match_runtime::network_match::local_source(session);
+    let houses: Vec<ChatHouse> = sim
+        .houses()
+        .order()
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, house)| {
+            sim.houses()
+                .get(house)
+                .and_then(|state| state.country())
+                .is_some_and(|country| rules.country_multiplay(sim.interner().resolve(country)))
+        })
+        .map(|(index, house)| ChatHouse {
+            index,
+            allied: crate::sim::combat::combat_weapon::is_ally_by_object(
+                Some(sim.house_alliances()),
+                sim.interner(),
+                local,
+                house,
+            ),
+            peers: session
+                .network_owner_sources(sim.interner().resolve(house))
+                .into_iter()
+                .filter(|source| connected.contains(source) && Some(*source) != local_source)
+                .collect(),
+        })
+        .collect();
+    Some(route_houses(
+        target,
+        sim.local_player_defeated(),
+        chat,
+        &houses,
+    ))
+}
+
+/// The taunt recipients (`0x0053645A..0x0053652B`): the connected peers of
+/// the Multiplay Houses whose chat-mask byte is set. The taunt command has
+/// already refused a local player who is out, so the observer gate never
+/// refuses here.
+pub fn listener_peers(
+    session: &crate::app::match_runtime::session::MatchSession,
+    sim_runtime: &SimHost,
+    chat: &ChatState,
+    local: InternedId,
+) -> Vec<usize> {
+    route(session, sim_runtime, chat, local, ChatTarget::Listeners)
+        .map_or_else(Vec::new, |(recipients, _)| recipients)
+}
+
+/// One Multiplay House as the send block sees it.
+#[derive(Debug, Clone)]
+struct ChatHouse {
+    /// House array index, the chat mask's index.
+    index: usize,
+    /// IsAlliedWith(local House, this House).
+    allied: bool,
+    /// The connected peers whose connections carry this House's name: one,
+    /// or each other player sharing it (VERA shared control), so a line to
+    /// the local House reaches its teammates.
+    peers: Vec<usize>,
+}
+
+fn route_houses(
+    target: ChatTarget,
+    local_inactive: bool,
+    chat: &ChatState,
+    houses: &[ChatHouse],
+) -> (Vec<usize>, bool) {
+    let inside = |house: &ChatHouse| match target {
+        ChatTarget::None | ChatTarget::Skirmish => false,
+        ChatTarget::Listeners => chat.listens(house.index),
+        ChatTarget::Allies => house.allied,
+        ChatTarget::All => true,
+    };
+    if local_inactive
+        && matches!(target, ChatTarget::Listeners | ChatTarget::Allies)
+        && houses.iter().any(|house| !inside(house))
+    {
+        return (Vec::new(), true);
+    }
+    let recipients = houses
+        .iter()
+        .filter(|house| inside(house))
+        .flat_map(|house| house.peers.iter().copied())
+        .collect();
+    (recipients, false)
+}
+
+/// Receive `0x0048D8DD..0x0048D9B8`: the line under the sender's name in its
+/// colour, then one more IncomingMessage (`0x0048D995`) on top of
+/// Add_Message's own. No mask, alliance or defeat filter applies. Native
+/// takes both from the packet; VERA's caller takes an admitted sender's from
+/// the roster ([`chat_sender`](crate::app::match_runtime::network_match::chat_sender)).
+/// Returns the UTF-16 units for optional WOL translation.
+/// RESIDUAL: the `-MESSAGES` game-name hash filter (`[0xA8D60D]`, off by
+/// default) is not ported; the switch is accepted and ignored.
+pub fn receive_packet(
+    ctx: &mut MessageCtx<'_>,
+    sounds: &mut UiSounds,
+    name: &str,
+    color: i32,
+    text: &str,
+) -> Vec<u16> {
+    let rgb = crate::app::input::messages::packet_player_line_rgb(ctx.rules, color);
+    crate::app::input::messages::post_chat_line(ctx, sounds, name, text, rgb);
+    sounds.push(UiSound::IncomingMessage);
+    text.encode_utf16().collect()
+}
+
+fn local_house(sim_runtime: &SimHost) -> Option<InternedId> {
+    sim_runtime.runtime()?.simulation.session().current_house()
+}
+
+#[cfg(all(test, tests_app_input_a_c))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn three_keys_open_the_edit_and_ctrl_blocks_them() {
+        let named = |key| Key::Named(key);
+        assert_eq!(
+            start_target(&named(NamedKey::Enter), false, false),
+            Some(ChatTarget::Listeners)
+        );
+        assert_eq!(
+            start_target(&named(NamedKey::Backspace), false, false),
+            Some(ChatTarget::Allies)
+        );
+        assert_eq!(
+            start_target(&named(NamedKey::Home), false, false),
+            Some(ChatTarget::Allies)
+        );
+        assert_eq!(
+            start_target(&named(NamedKey::End), false, false),
+            Some(ChatTarget::All)
+        );
+        assert_eq!(
+            start_target(&Key::Character("\\".into()), false, false),
+            Some(ChatTarget::All)
+        );
+        assert_eq!(
+            start_target(&Key::Character("a".into()), false, false),
+            None
+        );
+        assert_eq!(start_target(&named(NamedKey::Enter), true, false), None);
+        assert_eq!(
+            start_target(&named(NamedKey::End), true, false),
+            Some(ChatTarget::All),
+            "Home and End ignore Ctrl"
+        );
+        assert_eq!(
+            start_target(&Key::Character("\\".into()), true, true),
+            Some(ChatTarget::All),
+            "AltGr"
+        );
+    }
+
+    #[test]
+    fn skirmish_chat_opens_on_plain_enter_and_backspace_and_accepts_chat_or_commands() {
+        for key in [NamedKey::Enter, NamedKey::Backspace] {
+            assert!(opens_skirmish_chat(
+                &Key::Named(key),
+                ModifiersState::empty()
+            ));
+            assert!(!opens_skirmish_chat(
+                &Key::Named(key),
+                ModifiersState::CONTROL
+            ));
+        }
+        let mut chat = ChatState::default();
+        let mut list = crate::ui::messages::MessageList::scenario();
+        list.set_width(640);
+        for (text, expected) in [
+            ("hello", SkirmishPost::Message("hello ".into())),
+            ("/help", SkirmishPost::Command("/help ".into())),
+        ] {
+            chat.target = ChatTarget::Skirmish;
+            assert!(list.add_edit("Player: ", [1.0; 3], true));
+            for unit in text.encode_utf16() {
+                assert_eq!(
+                    chat.skirmish_post(list.input(EditKey::Unit(unit), &|s| s.len() as i32)),
+                    None
+                );
+            }
+            assert_eq!(
+                chat.skirmish_post(list.input(EditKey::Enter, &|s| s.len() as i32)),
+                Some(expected)
+            );
+            assert_eq!(chat.target, ChatTarget::None);
+        }
+    }
+
+    #[test]
+    fn wrapped_skirmish_chat_cannot_turn_into_a_cheat() {
+        let mut chat = ChatState::default();
+        let message = "Here is the command ";
+        assert_eq!(
+            chat.skirmish_post(EditInput::Overflowed(message.into())),
+            Some(SkirmishPost::Message(message.into()))
+        );
+        assert_eq!(
+            chat.skirmish_post(EditInput::Sent("/money 10000".into())),
+            Some(SkirmishPost::Message("/money 10000".into()))
+        );
+        assert_eq!(
+            chat.skirmish_post(EditInput::Overflowed("/spawn ".into())),
+            None
+        );
+        assert_eq!(
+            chat.skirmish_post(EditInput::Sent("/money 10000".into())),
+            Some(SkirmishPost::CommandTooLong)
+        );
+    }
+
+    #[test]
+    fn only_a_whole_pause_or_resume_line_is_a_command() {
+        assert_eq!(pause_command("/pause"), Some(true));
+        assert_eq!(pause_command(" /Resume "), Some(false));
+        assert_eq!(pause_command("/pause please"), None);
+        assert_eq!(pause_command("pause"), None);
+    }
+
+    fn houses() -> [ChatHouse; 3] {
+        [
+            // The local House, an allied peer and an enemy peer.
+            ChatHouse {
+                index: 0,
+                allied: true,
+                peers: Vec::new(),
+            },
+            ChatHouse {
+                index: 1,
+                allied: true,
+                peers: vec![1],
+            },
+            ChatHouse {
+                index: 2,
+                allied: false,
+                peers: vec![2],
+            },
+        ]
+    }
+
+    #[test]
+    fn each_target_picks_its_houses_connections() {
+        let mut chat = ChatState::default();
+        let houses = houses();
+        let route = |target, chat: &ChatState| route_houses(target, false, chat, &houses);
+        assert_eq!(route(ChatTarget::Listeners, &chat), (vec![1, 2], false));
+        assert_eq!(route(ChatTarget::Allies, &chat), (vec![1], false));
+        assert_eq!(route(ChatTarget::All, &chat), (vec![1, 2], false));
+        assert_eq!(route(ChatTarget::None, &chat), (vec![], false));
+        chat.set_listens(2, false);
+        assert_eq!(route(ChatTarget::Listeners, &chat), (vec![1], false));
+    }
+
+    #[test]
+    fn an_inactive_player_may_only_reach_everyone() {
+        let mut chat = ChatState::default();
+        let houses = houses();
+        assert_eq!(
+            route_houses(ChatTarget::Listeners, true, &chat, &houses),
+            (vec![1, 2], false),
+            "every House listens"
+        );
+        assert_eq!(
+            route_houses(ChatTarget::Allies, true, &chat, &houses),
+            (vec![], true),
+            "an enemy is outside"
+        );
+        chat.set_listens(1, false);
+        assert_eq!(
+            route_houses(ChatTarget::Listeners, true, &chat, &houses),
+            (vec![], true)
+        );
+        assert_eq!(
+            route_houses(ChatTarget::All, true, &chat, &houses),
+            (vec![1, 2], false)
+        );
+    }
+
+    #[test]
+    fn later_house_chat_and_beacons_survive_defeat_and_reset() {
+        let mut chat = ChatState::default();
+        let houses = [
+            ChatHouse {
+                index: 8,
+                allied: false,
+                peers: vec![7],
+            },
+            ChatHouse {
+                index: 31,
+                allied: true,
+                peers: vec![29],
+            },
+        ];
+        assert_eq!(
+            route_houses(ChatTarget::Listeners, false, &chat, &houses),
+            (vec![7, 29], false)
+        );
+        chat.set_listens(31, false);
+        assert_eq!(
+            route_houses(ChatTarget::Listeners, false, &chat, &houses),
+            (vec![7], false)
+        );
+        chat.local_player_defeated();
+        assert_eq!(
+            route_houses(ChatTarget::Listeners, true, &chat, &houses),
+            (vec![7, 29], false)
+        );
+        let mut beacons = crate::app::match_runtime::beacons::BeaconManager::default();
+        assert_eq!(beacons.store(31, [10, 20, 0], None), Some(0));
+        assert_eq!(
+            beacons.iter().next().map(|(house, slot, _)| (house, slot)),
+            Some((31, 0))
+        );
+        beacons = Default::default();
+        assert_eq!(beacons.iter().count(), 0);
+        assert!(beacons.can_place(31));
+    }
+
+    #[test]
+    fn the_mask_starts_set_and_defeat_sets_it_again() {
+        let mut chat = ChatState::default();
+        assert!((0..8).all(|index| chat.listens(index)));
+        chat.set_listens(2, false);
+        assert!(!chat.listens(2));
+        assert!(chat.listens(31), "VERA includes every House registry index");
+        chat.local_player_defeated();
+        assert!(chat.listens(2));
+    }
+
+    #[test]
+    fn escape_spawn_cancel_is_admitted_in_offline_campaign_and_skirmish_only() {
+        assert!(spawn_cancel_allowed(
+            SessionMode::Skirmish,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(spawn_cancel_allowed(
+            SessionMode::Campaign,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!spawn_cancel_allowed(
+            SessionMode::Lan,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!spawn_cancel_allowed(
+            SessionMode::Wol,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!spawn_cancel_allowed(
+            SessionMode::Campaign,
+            true,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!spawn_cancel_allowed(
+            SessionMode::Campaign,
+            false,
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(!spawn_cancel_allowed(
+            SessionMode::Campaign,
+            false,
+            false,
+            false,
+            true,
+            false
+        ));
+    }
+}

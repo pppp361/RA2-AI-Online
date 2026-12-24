@@ -1,0 +1,252 @@
+//! Replays `tools/spatial_oracle/aircraft_fire_at.json`: the original
+//! `0x00415EE0`, one call per row, through [`fire_at`].
+
+use super::*;
+use crate::sim::movement::air_movement::current_fly_speed;
+use crate::util::native_x87::NativeF64Bits;
+use serde_json::{Value, json};
+
+fn int(value: &Value) -> i32 {
+    value.as_i64().unwrap() as i32
+}
+
+fn coord(value: &Value) -> ProjectileCoord {
+    ProjectileCoord::new(int(&value[0]), int(&value[1]), int(&value[2]))
+}
+
+fn velocity(value: &Value) -> ProjectileVelocity {
+    ProjectileVelocity::from_native(std::array::from_fn(|i| {
+        NativeF64Bits::from_bits(u64::from_str_radix(value[i].as_str().unwrap(), 16).unwrap())
+    }))
+}
+
+fn bits(velocity: ProjectileVelocity) -> Value {
+    json!(
+        velocity
+            .native()
+            .map(|axis| format!("{:016x}", axis.bits()))
+    )
+}
+
+/// Answers each call from the row and logs it as the oracle logs the native
+/// call it stands for. Apparent_Speed is VERA's Fly port
+/// ([`current_fly_speed`]) over the row's type speed and CurrentSpeed, which
+/// the log compares with the value the original returned.
+struct Recorder {
+    input: Value,
+    velocity: ProjectileVelocity,
+    shroud_calls: i64,
+    calls: Vec<Value>,
+}
+
+impl FireAtHost for Recorder {
+    fn carries_passenger(&mut self) -> bool {
+        self.input["passenger"].as_bool().unwrap()
+    }
+
+    fn drop_payload(&mut self) {
+        self.calls.push(json!(["drop_payload"]));
+    }
+
+    fn techno_fire_at(&mut self) -> Option<AircraftShot> {
+        self.calls.push(json!(["techno_fire_at"]));
+        self.input["bullet"]
+            .as_bool()
+            .unwrap()
+            .then(|| AircraftShot::new(int(&self.input["rot"]), self.velocity))
+    }
+
+    fn apparent_speed(&mut self) -> i32 {
+        let fraction =
+            NativeF64Bits::from_bits(self.input["current_speed"].as_f64().unwrap().to_bits());
+        let speed = current_fly_speed(int(&self.input["type_speed"]), fraction);
+        self.calls.push(json!(["apparent_speed", speed]));
+        speed
+    }
+
+    fn facing(&mut self) -> u16 {
+        self.calls.push(json!(["facing"]));
+        int(&self.input["facing"]) as u16
+    }
+
+    fn coords(&mut self) -> ProjectileCoord {
+        coord(&self.input["location"])
+    }
+
+    fn target_coords(&mut self) -> ProjectileCoord {
+        coord(&self.input["target_location"])
+    }
+
+    fn weapon0_speed(&mut self) -> i32 {
+        self.calls.push(json!(["weapon0_speed"]));
+        int(&self.input["weapon0_speed"])
+    }
+
+    fn set_velocity(&mut self, velocity: ProjectileVelocity) {
+        self.velocity = velocity;
+    }
+
+    /// The row's one client: the owner's, when it is the player.
+    fn player_clients(&mut self) -> HumanPlayerClients {
+        self.calls.push(json!(["owner_is_player"]));
+        if self.input["player"].as_bool().unwrap() {
+            HumanPlayerClients::Own(crate::sim::intern::StringInterner::new().intern("Player"))
+        } else {
+            HumanPlayerClients::None
+        }
+    }
+
+    fn location(&mut self) -> ProjectileCoord {
+        coord(&self.input["location"])
+    }
+
+    fn is_shrouded(&mut self, _client: InternedId, point: ProjectileCoord) -> bool {
+        self.calls
+            .push(json!(["is_shrouded", [point.x, point.y, point.z]]));
+        let shrouded = self.input["shrouded_at"].as_i64() == Some(self.shroud_calls);
+        self.shroud_calls += 1;
+        shrouded
+    }
+
+    fn reveal_area(&mut self, _client: InternedId, final_pass: bool) {
+        self.calls.push(json!([
+            "reveal_area",
+            self.input["location"],
+            self.input["sight_range"],
+            i32::from(final_pass)
+        ]));
+    }
+
+    fn destroy_after_firing(&mut self) -> bool {
+        self.input["destroy"].as_bool().unwrap()
+    }
+
+    fn uninit(&mut self) {
+        self.calls.push(json!(["uninit"]));
+    }
+}
+
+/// Every row: the call log (Apparent_Speed's value included) and the
+/// bullet's velocity afterwards, bit for bit: the passenger arm, a NULL
+/// bullet, ROT 0 over speeds, CurrentSpeeds, facings and velocities (the
+/// zero and vertical vectors the Vector3D guards seed among them), ROT 1
+/// over velocities, target offsets (the Location itself among them) and
+/// weapon speeds (0 included), other ROTs, each shroud probe and the
+/// reveal pair, and `+0x6CA`.
+#[test]
+fn fire_at_matches_the_original() {
+    let oracle: Value = serde_json::from_str(crate::test_fixture::text(
+        "tools/spatial_oracle/aircraft_fire_at.json",
+    ))
+    .expect("aircraft_fire_at.json");
+    let rows = oracle["fire_at"].as_array().unwrap();
+    assert_eq!(rows.len(), 320);
+    for row in rows {
+        let input = &row["input"];
+        let name = input["name"].as_str().unwrap();
+        let mut host = Recorder {
+            input: input.clone(),
+            velocity: velocity(&input["velocity"]),
+            shroud_calls: 0,
+            calls: Vec::new(),
+        };
+        fire_at(&mut host);
+        assert_eq!(json!(host.calls), row["calls"], "{name}");
+        assert_eq!(bits(host.velocity), row["velocity"], "{name}");
+    }
+}
+
+/// Two clients, the second a Wasm module seat's map: each shroud probe
+/// stamps the Dummy off the map, as `NativeCellQuery::lookup` does, and
+/// nothing is shrouded, so every probe runs.
+struct SeatProbes {
+    dummy: crate::map::resolved_terrain::SharedCellDummy,
+    player: InternedId,
+    seat: InternedId,
+    probes: Vec<(InternedId, ProjectileCoord)>,
+    /// Each GetCoords of the target finds it one cell further on.
+    target_calls: i32,
+}
+
+impl FireAtHost for SeatProbes {
+    fn carries_passenger(&mut self) -> bool {
+        false
+    }
+    fn drop_payload(&mut self) {}
+    fn techno_fire_at(&mut self) -> Option<AircraftShot> {
+        let zero = NativeF64Bits::from_bits(0);
+        Some(AircraftShot::new(
+            2,
+            ProjectileVelocity::from_native([zero; 3]),
+        ))
+    }
+    fn apparent_speed(&mut self) -> i32 {
+        0
+    }
+    fn facing(&mut self) -> u16 {
+        0
+    }
+    fn coords(&mut self) -> ProjectileCoord {
+        ProjectileCoord::new(0, 0, 0)
+    }
+    fn target_coords(&mut self) -> ProjectileCoord {
+        self.target_calls += 1;
+        ProjectileCoord::new(0x10000 + 0x100 * self.target_calls, 0x10000, 0)
+    }
+    fn weapon0_speed(&mut self) -> i32 {
+        0
+    }
+    fn set_velocity(&mut self, _velocity: ProjectileVelocity) {}
+    fn player_clients(&mut self) -> HumanPlayerClients {
+        HumanPlayerClients::All([self.player, self.seat].into())
+    }
+    fn location(&mut self) -> ProjectileCoord {
+        ProjectileCoord::new(0x8000, 0x8000, 0)
+    }
+    fn is_shrouded(&mut self, client: InternedId, point: ProjectileCoord) -> bool {
+        self.dummy.stamp_coord(point.x / 256, point.y / 256);
+        self.probes.push((client, point));
+        false
+    }
+    fn reveal_area(&mut self, _client: InternedId, _final_pass: bool) {}
+    fn seat_map_walk(
+        &mut self,
+        client: InternedId,
+    ) -> Option<crate::map::resolved_terrain::DetachedRun> {
+        (client == self.seat).then(|| self.dummy.detach())
+    }
+    fn destroy_after_firing(&mut self) -> bool {
+        false
+    }
+    fn uninit(&mut self) {}
+}
+
+/// A seat's map is a client of its own house's shots (`Own(seat)`), but its
+/// shroud probes stamp a copy of the Dummy private to its walk
+/// (`FireAtHost::seat_map_walk`): the shared Dummy keeps the player's last
+/// probe, its target, where it would stand without the seat.
+#[test]
+fn a_seat_client_leaves_the_dummy_where_the_player_left_it() {
+    let mut interner = crate::sim::intern::StringInterner::new();
+    let mut host = SeatProbes {
+        dummy: crate::map::resolved_terrain::SharedCellDummy::fresh(),
+        player: interner.intern("Player"),
+        seat: interner.intern("Seat"),
+        probes: Vec::new(),
+        target_calls: 0,
+    };
+    fire_at(&mut host);
+    let per_client = SHROUD_PROBES.len() + 1;
+    assert_eq!(host.probes.len(), 2 * per_client);
+    assert!(
+        host.probes[per_client..]
+            .iter()
+            .all(|&(client, _)| client == host.seat)
+    );
+    let [player_target, seat_target] = [per_client - 1, 2 * per_client - 1].map(|i| {
+        let (_, point) = host.probes[i];
+        (point.x / 256, point.y / 256)
+    });
+    assert_ne!(player_target, seat_target);
+    assert_eq!(host.dummy.snapshot().coord, player_target);
+}

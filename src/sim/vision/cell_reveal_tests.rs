@@ -1,0 +1,545 @@
+//! Original MapCell/cache controls. Fixture inputs are native supplied storage;
+//! expected values are executed bytes, never a second edge-frame algorithm.
+use super::cell_reveal_fixture::seed_cell;
+use super::*;
+use crate::map::resolved_terrain::ResolvedTerrainGrid;
+use crate::sim::vision::MapTransition;
+use crate::util::save_codec;
+use serde_json::{Value, json};
+
+#[test]
+fn fog_regrowth_preserves_ground_and_gap_visibility_for_the_radar() {
+    let viewer = crate::sim::intern::test_intern("Player");
+    let mut fog = FogState::new(12, 12);
+    let mut vis = OwnerVisibility::new(12, 12);
+    let cell = (9, 10);
+    let index = vis.index(cell.0, cell.1).unwrap();
+    seed_cell(
+        &mut vis,
+        VisibilityCell::Real(index),
+        &json!({"counter": 0, "gap": 0, "alt": 8, "flags": 3, "cache": [2, 6]}),
+    );
+    fog.by_owner.insert(viewer, vis);
+    let before = fog.by_owner[&viewer].cells_raw();
+
+    assert!(fog.begin_fog_regrowth_cell(viewer, cell, None));
+    let vis = &fog.by_owner[&viewer];
+    assert_eq!(vis.map_cell_edge_cache[index].frames, [2, -2]);
+    assert_eq!(vis.cells_raw(), before);
+    assert!(fog.radar_regrowth());
+    assert!(!fog.has_radar_refreshes());
+}
+
+#[test]
+fn counter_updates_preserve_ground_bits_independently_of_projected_sight() {
+    // Display::MapCell4A9CA0 calls Cell487630/487690 before its edge queries.
+    // Positive reveal counters and final releases preserve a prior partial12C.
+    let viewer = crate::sim::intern::test_intern("Player");
+    let mut results = Vec::new();
+    for (final_pass, counter, open) in [
+        (false, 7, false),
+        (true, 2, false),
+        (false, 7, true),
+        (true, 2, true),
+    ] {
+        let mut fog = FogState::new(12, 12);
+        let mut vis = OwnerVisibility::new(12, 12);
+        let index = vis.index(9, 10).unwrap();
+        seed_cell(
+            &mut vis,
+            VisibilityCell::Real(index),
+            &json!({
+                "counter": counter, "gap": 0, "alt": 8,
+                "flags": 2, "cache": [127, 126],
+            }),
+        );
+        vis.shroud_knowledge[index].set_open_for_test(open);
+        fog.by_owner.insert(viewer, vis);
+        let notify = fog
+            .reveal_map_cell(
+                viewer,
+                (9, 10),
+                final_pass,
+                None,
+                MapRevealProjection::Transient,
+            )
+            .unwrap();
+        let vis = &fog.by_owner[&viewer];
+        results.push((
+            vis.shroud_knowledge[index].counter(),
+            vis.ground_flags[index],
+            vis.shroud_knowledge[index].open(),
+        ));
+        assert_eq!(vis.map_cell_edge_cache[index].frames, [-2, -2]);
+        assert!(!notify.fresh);
+    }
+    assert_eq!(
+        results,
+        [(6, 8, false), (0, 8, false), (6, 8, true), (0, 8, true)]
+    );
+}
+
+pub(crate) use super::cell_reveal_fixture::{
+    assert_native_cell_history, discovery_corpus, native_map_cell_fixture, pair,
+};
+
+#[test]
+fn native_forced_map_frontier_cache_and_notifications_preserve_counters() {
+    let corpus: Value = serde_json::from_str(crate::test_fixture::text(
+        "tools/spatial_oracle/trigger_forced_map.json",
+    ))
+    .unwrap();
+    let viewer = crate::sim::intern::test_intern("Player");
+    let (mut fog, terrain) = native_map_cell_fixture(&corpus["topology"], viewer);
+    for row in corpus["controls"].as_array().unwrap() {
+        let query = NativeCellQuery::canonical(&terrain);
+        let notification = fog.reveal_forced_map_cell(viewer, pair(&row["cell"]), Some(&query));
+        assert_eq!(
+            notification.is_some(),
+            row["returned_al"] == 1,
+            "{}",
+            row["name"]
+        );
+        let expected = row["notifications"].as_array().unwrap().first();
+        assert_eq!(
+            notification
+                .as_ref()
+                .map(|event| json!([event.cell.0, event.cell.1, event.fresh])),
+            expected.map(|event| json!([event["cell"][0], event["cell"][1], event["fresh"] == 1])),
+            "{}",
+            row["name"]
+        );
+        for cell in row["cells"].as_array().unwrap() {
+            assert_native_cell_history(&fog, viewer, cell, &terrain, false);
+        }
+        //5865F0's later empty-cell discovery stamps the Dummy after this leaf
+        //returns its notification. Compare the retained coordinate only in
+        //the unchanged case, which executes no notification receiver.
+        if notification.is_none() {
+            assert_native_cell_history(&fog, viewer, &row["dummy"], &terrain, true);
+        }
+        assert_eq!(row["rng_before"], row["rng_after"]);
+        assert!(row["rng_calls"].as_array().unwrap().is_empty());
+        let restored: FogState =
+            save_codec::deserialize(&save_codec::serialize(&fog).unwrap()).unwrap();
+        for cell in row["cells"].as_array().unwrap() {
+            assert_native_cell_history(&restored, viewer, cell, &terrain, false);
+        }
+    }
+}
+
+#[test]
+fn bulk_map_store_shares_forced_reveal_admission_without_changing_frame_bytes() {
+    let corpus: Value = serde_json::from_str(crate::test_fixture::text(
+        "tools/spatial_oracle/trigger_forced_map.json",
+    ))
+    .unwrap();
+    let viewer = crate::sim::intern::test_intern("Player");
+    let (mut fog, terrain) = native_map_cell_fixture(&corpus["topology"], viewer);
+    let query = NativeCellQuery::canonical(&terrain);
+    fog.reveal_forced_map_cell(viewer, (9, 10), Some(&query));
+    let frames = fog.by_owner[&viewer]
+        .map_cell_edge_cache_for_test((9, 10))
+        .0;
+    for cell in corpus["topology"]["allocated_cells"].as_array().unwrap() {
+        fog.by_owner
+            .get_mut(&viewer)
+            .unwrap()
+            .store_bulk_map_cell(pair(&cell["cell"]), false);
+    }
+    //577ED1/577EE0 writes bits18/3, leaving120/121 and pending20.
+    let view = &fog.by_owner[&viewer];
+    assert_eq!(view.map_cell_edge_cache_for_test((9, 10)), (frames, 3));
+    assert!(view.shroud_knowledge[view.index(9, 10).unwrap()].pending());
+    let notification = fog
+        .reveal_forced_map_cell(viewer, (9, 10), Some(&query))
+        .unwrap();
+    assert!(!notification.fresh);
+    let native_center = corpus["controls"][2]["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cell| pair(&cell["cell"]) == (9, 10))
+        .unwrap();
+    assert_eq!(
+        fog.by_owner[&viewer]
+            .map_cell_edge_cache_for_test((9, 10))
+            .0,
+        [
+            native_center["cache"][0].as_i64().unwrap() as i8,
+            native_center["cache"][1].as_i64().unwrap() as i8
+        ]
+    );
+    fog.by_owner
+        .get_mut(&viewer)
+        .unwrap()
+        .store_bulk_map_cell((9, 10), true);
+    assert_eq!(
+        fog.by_owner[&viewer]
+            .map_cell_edge_cache_for_test((9, 10))
+            .1,
+        0
+    );
+    assert!(
+        fog.reveal_forced_map_cell(viewer, (9, 10), Some(&query))
+            .unwrap()
+            .fresh
+    );
+}
+
+#[test]
+fn native_reshroud_leave_and_signed_clear_gate_preserve_gap_and_edge_bytes() {
+    // --reshroud executes487690 and the actual577D26..577D4D mask branch.
+    // Expected values are produced by that selected original run, including
+    // signed overflow; this test does not carry a second counter algorithm.
+    let corpus: Value = serde_json::from_str(crate::test_fixture::text(
+        "tools/spatial_oracle/trigger_reshroud.json",
+    ))
+    .unwrap();
+    let viewer = crate::sim::intern::test_intern("Player");
+    for row in corpus["scalar_controls"].as_array().unwrap() {
+        let topology = json!({
+            "allocated_cells": [row["input"]],
+            "dummy_prior": corpus["controls"][0]["topology"]["dummy_prior"],
+        });
+        let (mut fog, terrain) = native_map_cell_fixture(&topology, viewer);
+        let cell = pair(&row["input"]["cell"]);
+        let view = fog.by_owner.get_mut(&viewer).unwrap();
+        let index = view.index(cell.0, cell.1).unwrap();
+        view.shroud_knowledge[index].leave();
+        assert_native_cell_history(&fog, viewer, &row["after_leave"], &terrain, false);
+
+        // Start from the same supplied native prior and call the production
+        // combined receiver. Its negative-counter branch must retain bits18/3.
+        let (mut fog, _) = native_map_cell_fixture(&topology, viewer);
+        fog.by_owner
+            .get_mut(&viewer)
+            .unwrap()
+            .store_reshrouded_map_cell(cell);
+        assert_native_cell_history(&fog, viewer, &row["stored"], &terrain, false);
+        let loaded: FogState =
+            save_codec::deserialize(&save_codec::serialize(&fog).unwrap()).unwrap();
+        assert_native_cell_history(&loaded, viewer, &row["stored"], &terrain, false);
+        assert_eq!(row["rng_before"], row["rng_after"], "{}", row["name"]);
+        assert!(row["rng_calls"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn native_reshroud_allocated_cursor_stops_on_null_and_calls_shared_receiver() {
+    let corpus: Value = serde_json::from_str(crate::test_fixture::text(
+        "tools/spatial_oracle/trigger_reshroud.json",
+    ))
+    .unwrap();
+    let viewer = crate::sim::intern::test_intern("Player");
+    for name in ["current_house", "null_house", "allocated_hole"] {
+        let row = corpus["controls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap();
+        let (mut fog, terrain) = native_map_cell_fixture(&row["topology"], viewer);
+        let width = row["size_width"].as_i64().unwrap() as i32;
+        let cells: Vec<_> = terrain
+            .native_cell_iterator(width)
+            .map(|cell| (cell.rx, cell.ry))
+            .collect();
+        assert_eq!(json!(cells), row["visits"], "{name}");
+        assert!(fog.admit_whole_map_reveal(viewer));
+        let mut world = crate::sim::world::Simulation::default();
+        world.fog = fog;
+        world.map.resolved_terrain = Some(terrain.clone());
+        world.transition_whole_map_with_gap_reentry(
+            viewer,
+            cells,
+            MapTransition::Reshroud,
+            false,
+            &std::collections::BTreeMap::new(),
+            Some(&[]),
+            &std::collections::BTreeMap::new(),
+            &crate::sim::vision::VisionConfig::default(),
+            crate::sim::world::UninitContext::default(),
+        );
+        let fog = world.fog;
+        assert_eq!(
+            fog.whole_map_revealed_for_owner(viewer),
+            row["houses"]["player"]["revealed"] == 1,
+            "{name}"
+        );
+        for cell in row["cells"].as_array().unwrap() {
+            assert_native_cell_history(&fog, viewer, cell, &terrain, false);
+        }
+        // Null allocated slots do not query or restamp the shared Dummy.
+        assert_native_cell_history(&fog, viewer, &row["dummy"], &terrain, true);
+        assert_eq!(row["rng_before"], row["rng_after"], "{name}");
+        assert!(row["rng_calls"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn native_trigger_reveal_edge_channels_match_all_original_masks_and_center_gates() {
+    let corpus = discovery_corpus();
+    let controls = &corpus["cache_controls"];
+    let viewer = crate::sim::intern::test_intern("Player");
+    let (mut fog, terrain) = native_map_cell_fixture(&controls["topology"], viewer);
+    let cells = NativeCellQuery::canonical(&terrain);
+    // The same center on a copy whose cells are not all row-major, so it
+    // has no interior cells and every frame looks its neighbours up.
+    let looked_up = {
+        let mut cells = terrain.cells().to_vec();
+        cells.swap(0, 1);
+        ResolvedTerrainGrid::from_cells(terrain.width(), terrain.height(), cells)
+    };
+    assert!(terrain.interior_cells().is_some() && looked_up.interior_cells().is_none());
+    let looked_up = NativeCellQuery::canonical(&looked_up);
+    let center = (9, 10);
+    for (channel, cells) in [
+        (0usize, &cells),
+        (1, &cells),
+        (0, &looked_up),
+        (1, &looked_up),
+    ] {
+        for (mask, expected) in controls["channel_mask_outputs"][channel]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let view = fog.by_owner.get_mut(&viewer).unwrap();
+            let index = view.index(center.0, center.1).unwrap();
+            if channel == 0 {
+                view.ground_flags[index] = 8;
+            } else {
+                view.map_cell_edge_cache[index].initialized = true;
+            }
+            for input in controls["neighbor_masks"].as_array().unwrap() {
+                let x = (9i16).wrapping_add(input[0].as_i64().unwrap() as i16) as u16;
+                let y = (10i16).wrapping_add(input[1].as_i64().unwrap() as i16) as u16;
+                let index = view.index(x, y).unwrap();
+                let set = mask & input[2].as_u64().unwrap() as usize == 0;
+                if channel == 0 {
+                    view.ground_flags[index] = if set { 8 } else { 0 };
+                } else {
+                    view.map_cell_edge_cache[index].initialized = set;
+                }
+            }
+            view.edge_inputs_cache.take();
+            assert_eq!(
+                i64::from(fog.map_cell_edge_frame(viewer, center, channel != 0, Some(cells))),
+                expected.as_i64().unwrap(),
+                "channel{channel} mask{mask}"
+            );
+        }
+    }
+    for input in controls["center_gates"].as_array().unwrap() {
+        let channel = input["channel"].as_u64().unwrap();
+        let value = input["center"].as_u64().unwrap() as u8;
+        let view = fog.by_owner.get_mut(&viewer).unwrap();
+        let index = view.index(9, 10).unwrap();
+        if channel == 0 {
+            view.ground_flags[index] = value;
+        } else {
+            view.map_cell_edge_cache[index].initialized = value & 2 != 0;
+            view.map_cell_edge_cache[index].fog_open = value & 1 != 0;
+        }
+        view.edge_inputs_cache.take();
+        assert_eq!(
+            i64::from(fog.map_cell_edge_frame(viewer, center, channel != 0, Some(&cells))),
+            input["returned"].as_i64().unwrap()
+        );
+    }
+}
+
+#[test]
+fn native_trigger_reveal_retained_cache_admission_matches_original_histories() {
+    let corpus = discovery_corpus();
+    let controls = &corpus["cache_controls"];
+    let viewer = crate::sim::intern::test_intern("Player");
+    let (mut fog, terrain) = native_map_cell_fixture(&controls["topology"], viewer);
+    for history in controls["histories"].as_array().unwrap() {
+        let cells = NativeCellQuery::canonical(&terrain);
+        let notify = fog.reveal_map_cell(
+            viewer,
+            pair(&history["cell"]),
+            history["final"] == 1,
+            Some(&cells),
+            crate::sim::vision::MapRevealProjection::Transient,
+        );
+        let expected = history["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["pc"] == "005865F0");
+        assert_eq!(
+            notify
+                .as_ref()
+                .map(|event| json!([event.cell.0, event.cell.1, event.fresh])),
+            expected.map(|event| json!([event["cell"][0], event["cell"][1], event["fresh"] == 1])),
+            "{}",
+            history["stage"]
+        );
+        for row in history["states"].as_array().unwrap() {
+            assert_native_cell_history(&fog, viewer, row, &terrain, false);
+        }
+        let restored: FogState =
+            save_codec::deserialize(&save_codec::serialize(&fog).unwrap()).unwrap();
+        for row in history["states"].as_array().unwrap() {
+            assert_native_cell_history(&restored, viewer, row, &terrain, false);
+        }
+        assert_eq!(
+            restored.by_owner[&viewer].map_cell_edge_cache_for_test(pair(&history["cell"])),
+            fog.by_owner[&viewer].map_cell_edge_cache_for_test(pair(&history["cell"]))
+        );
+    }
+}
+
+/// RevealCell4AA050 over every cell of a bare 5x4 plane in row order. With no
+/// terrain, off-plane neighbors read the never-explored Dummy. Each cell is
+/// explored and notifies once, fresh; no counter or current sight moves; only
+/// cells whose eight neighbors are all on the plane open (`0x10`).
+#[test]
+fn reveal_cell_explores_every_cell_and_opens_only_surrounded_ones() {
+    let viewer = crate::sim::intern::test_intern("Player");
+    let mut fog = FogState::new(5, 4);
+    let mut notified = Vec::new();
+    for y in 0..4 {
+        for x in 0..5 {
+            let notify = fog
+                .reveal_cell(viewer, (x, y), None)
+                .expect("an unexplored cell changes");
+            assert!(notify.fresh);
+            notified.push(notify.cell);
+        }
+    }
+    let rows: Vec<_> = (0..4).flat_map(|y| (0..5).map(move |x| (x, y))).collect();
+    assert_eq!(notified, rows);
+    let view = &fog.by_owner[&viewer];
+    for (x, y) in rows {
+        let index = view.index(x, y).unwrap();
+        let surrounded = (1..4).contains(&x) && (1..3).contains(&y);
+        let expected = if surrounded { 0x18 } else { 0x08 };
+        assert_eq!(view.ground_flags[index], expected, "ground at {x},{y}");
+        assert_eq!(
+            view.shroud_knowledge[index].counter(),
+            1,
+            "counter at {x},{y}"
+        );
+        assert!(fog.is_cell_revealed(viewer, x, y));
+        assert!(!fog.is_cell_visible(viewer, x, y));
+        assert!(fog.is_ground_unshrouded(viewer, x, y));
+    }
+    assert_eq!(view.dummy_visibility, DummyVisibility::default());
+}
+
+/// The neighbor branch that opens a cell (`0x004AA17C..0x004AA204`) stores its
+/// eight neighbors' frames but not its own. On a 3x3 plane only the middle
+/// cell can be surrounded: opened as the last corner's neighbor, it keeps the
+/// frame its last other neighbor gave it. Revealed last itself, its own -1
+/// frame opens it.
+#[test]
+fn reveal_cell_opens_a_surrounded_neighbor_without_storing_its_frame() {
+    let viewer = crate::sim::intern::test_intern("Player");
+    let middle = (1, 1);
+    let plane = |last: (u16, u16)| {
+        let mut fog = FogState::new(3, 3);
+        for y in 0..3 {
+            for x in 0..3 {
+                if (x, y) != last {
+                    fog.reveal_cell(viewer, (x, y), None);
+                }
+            }
+        }
+        fog
+    };
+    let open = |fog: &FogState, cell: (u16, u16)| {
+        let view = &fog.by_owner[&viewer];
+        view.ground_flags[view.index(cell.0, cell.1).unwrap()] & 0x10 != 0
+    };
+
+    let corner = (2, 2);
+    let mut fog = plane(corner);
+    let (before, _) = fog.by_owner[&viewer].map_cell_edge_cache_for_test(middle);
+    assert!(before[0] >= 0, "the corner is still unexplored: {before:?}");
+    assert_eq!(
+        fog.map_cell_edge_frame(viewer, middle, false, None),
+        before[0]
+    );
+    assert!(fog.reveal_cell(viewer, corner, None).unwrap().fresh);
+    assert!(open(&fog, middle));
+    assert!(!open(&fog, corner), "a corner borders the unexplored Dummy");
+    assert_eq!(
+        fog.by_owner[&viewer].map_cell_edge_cache_for_test(middle).0,
+        before
+    );
+    assert_eq!(fog.map_cell_edge_frame(viewer, middle, false, None), -1);
+    // Its own visit stores the -1 and notifies the change, not fresh.
+    assert!(!fog.reveal_cell(viewer, middle, None).unwrap().fresh);
+    assert_eq!(
+        fog.by_owner[&viewer].map_cell_edge_cache_for_test(middle).0[0],
+        -1
+    );
+
+    let mut fog = plane(middle);
+    assert!(!open(&fog, middle));
+    assert!(fog.reveal_cell(viewer, middle, None).unwrap().fresh);
+    assert!(open(&fog, middle));
+    assert_eq!(
+        fog.by_owner[&viewer].map_cell_edge_cache_for_test(middle).0[0],
+        -1
+    );
+}
+
+/// `reveal_cell` reads `frames` and `map_cell_edge_frame` reads `fog_open` of
+/// cells whose cache is not initialized, so the state hash covers them too.
+#[test]
+fn uninitialized_edge_cache_fields_move_the_state_hash() {
+    use crate::util::state_hasher::StateHasher;
+    use std::hash::Hasher;
+    let hash = |visibility: &OwnerVisibility| {
+        let mut hasher = StateHasher::new();
+        visibility.hash_cells(&mut hasher);
+        hasher.finish()
+    };
+    let base = OwnerVisibility::new(4, 4);
+    assert!(!base.map_cell_edge_cache[5].initialized);
+    let mut open = base.clone();
+    open.map_cell_edge_cache[5].fog_open = true;
+    let mut framed = base.clone();
+    framed.map_cell_edge_cache[5].frames[0] = 3;
+    assert_ne!(hash(&open), hash(&base));
+    assert_ne!(hash(&framed), hash(&base));
+}
+
+#[test]
+fn explored_frontier_keeps_pending_conceal_until_the_sweep() {
+    // Cell4876F0 -> GAP6FB170 cell write -> RevealCell4AA050 ->
+    // MapCell4A9CA0/Cell487630 -> Map578100 pending-cell sweep.
+    let viewer = crate::sim::intern::test_intern("Player");
+    for frontier in [false, true] {
+        let mut fog = FogState::new(12, 12);
+        fog.reveal_map_cell(viewer, (9, 10), false, None, MapRevealProjection::Fire);
+        let index = fog.by_owner[&viewer].index(9, 10).unwrap();
+        fog.by_owner.get_mut(&viewer).unwrap().add_gap_cell(index);
+        fog.reveal_cell(viewer, (9, 10), None);
+        if !frontier {
+            fog.reveal_map_cell(viewer, (9, 10), false, None, MapRevealProjection::Fire);
+        }
+        let before = &fog.by_owner[&viewer];
+        assert_eq!(before.ground_flags[index], if frontier { 8 } else { 24 });
+        assert_eq!(before.shroud_knowledge[index].counter(), 1);
+        assert_eq!(before.shroud_knowledge[index].gap_counter(), 1);
+        assert!(before.shroud_knowledge[index].open());
+        assert!(before.shroud_knowledge[index].pending());
+        fog.reveal_map_cell(viewer, (9, 10), false, None, MapRevealProjection::Transient);
+        let after = &fog.by_owner[&viewer];
+        assert_eq!(after.shroud_knowledge[index].counter(), -1);
+        assert_eq!(after.ground_flags[index], 24);
+        assert_eq!(after.shroud_knowledge[index].pending(), frontier);
+        fog.sweep_pending_map_cell(viewer, (9, 10), None);
+        let swept = &fog.by_owner[&viewer];
+        assert!(!swept.shroud_knowledge[index].pending());
+        assert_eq!(swept.shroud_knowledge[index].counter(), -1);
+        assert_eq!(swept.ground_flags[index], if frontier { 0 } else { 24 });
+    }
+}

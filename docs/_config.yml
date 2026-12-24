@@ -1,0 +1,11 @@
+title: RA2 AI Online · 正式版 1.0
+description: >-
+  项目基于 VERA 0.4.9 开发，支持本机模型对战和局域网对战。
+  各语言目录收录上游引擎技术参考，使用其他版本请自行确认兼容性。
+  本版本已移除互联网联机和内置更新功能。
+theme: jekyll-theme-minimal
+show_downloads: false
+exclude:
+  - readme
+  - atlas
+  - stats

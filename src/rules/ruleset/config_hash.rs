@@ -1,0 +1,2792 @@
+//! `RuleSet::simulation_config_hash`: the compatibility identity of the
+//! loaded rules and the ART inputs bound to them.
+
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+
+use crate::rules::object_type::ObjectCategory;
+use crate::util::native_x87::NativeF64Bits;
+
+use super::{RuleSet, default_fog_rate, default_shroud_rate};
+
+impl RuleSet {
+    /// Compatibility identity for processed rules plus the resolved animation,
+    /// effect-frame, terrain-spawner frame, smudge-selection, projectile
+    /// launch and TechnoType `CanBeHidden=` and `Palette=` ART inputs bound to
+    /// this ruleset.
+    /// Other asset-derived simulation inputs are added by later ownership
+    /// slices and are not claimed by this hash yet. Replays and saves compare
+    /// it across platforms, so it folds with the portable
+    /// [`StateHasher`](crate::util::state_hasher::StateHasher).
+    pub fn simulation_config_hash(&self) -> u64 {
+        let mut hasher = crate::util::state_hasher::StateHasher::new();
+        // v34: Country starting-veterancy; optional extensions add domains below.
+        b"rules-simulation-config-v34".hash(&mut hasher);
+        self.source_ini_hash.hash(&mut hasher);
+        // Phobos' attack script actions read `[AITargetTypes]`; a stock game
+        // has neither the section nor the actions, so it adds no tag.
+        if self.phobos() && !self.ai_target_types.is_empty() {
+            b"phobos-ai-target-types-v1".hash(&mut hasher);
+            self.ai_target_types.hash(&mut hasher);
+        }
+        // Eager and authored loads recover the same deck, including wooden rims.
+        b"independent-high-bridge-deck-v6".hash(&mut hasher);
+        // NPatch's side-indexed gate lists, wall overlays and random-country
+        // limit change what a match plays. Keep stock data out of the hash:
+        // their empty values and absent limit add no tag.
+        let building_types = &self.general.building_types;
+        if self.npatch()
+            && (!building_types.side_gate_one.is_empty()
+                || !building_types.side_gate_two.is_empty()
+                || !building_types.overlay_walls.is_empty()
+                || building_types.playable_countries.is_some())
+        {
+            b"npatch-side-features-v2".hash(&mut hasher);
+            (
+                &building_types.side_gate_one,
+                &building_types.side_gate_two,
+                &building_types.overlay_walls,
+                building_types.playable_countries,
+            )
+                .hash(&mut hasher);
+        }
+        // A previous scenario's list survives RulesClass's Type reset even
+        // when the incoming source text omits AIHateDelays.
+        if !self.general.ai_hate_delays.is_empty() {
+            b"ai-hate-delays-v1".hash(&mut hasher);
+            self.general.ai_hate_delays.hash(&mut hasher);
+        }
+        // Identical current text can inherit different CombatDamage values.
+        b"drain-money-controls-v1".hash(&mut hasher);
+        self.general.drain_money_frame_delay.hash(&mut hasher);
+        self.general.drain_money_amount.hash(&mut hasher);
+        // The separately saved global89EA40 table can differ for identical
+        // current INI text after earlier Process passes or a load.
+        self.terrain_rules.hash(&mut hasher);
+        // ReadAudioVisual669A60/669A99/669FC3 can retain different fixed
+        // sound references for identical current INI text after a reset/load.
+        b"global-sound-references-v1".hash(&mut hasher);
+        self.general.bomb_ticking_sound.hash(&mut hasher);
+        self.general.bomb_attach_sound.hash(&mut hasher);
+        self.general.psychic_reveal_activate_sound.hash(&mut hasher);
+        [
+            &self.general.gui_build_sound,
+            &self.general.gui_tab_sound,
+            &self.general.building_slam,
+        ]
+        .hash(&mut hasher);
+        if self.ra2() {
+            self.general.building_drop.hash(&mut hasher);
+        }
+        b"mind-control-sound-references-v1".hash(&mut hasher);
+        (
+            &self.mind_control.mind_control_sound,
+            &self.mind_control.mind_cleared_sound,
+            &self.mind_control.overload_sound,
+        )
+            .hash(&mut hasher);
+        self.object_list
+            .iter()
+            .map(|object| {
+                (
+                    (object.category, object.id.to_ascii_uppercase()),
+                    &object.mind_cleared_sound,
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        b"infantry-sequence-bank-v1".hash(&mut hasher);
+        Self::by_upper_id(self.object_list.iter().filter_map(|object| {
+            object
+                .infantry_sequence_bank()
+                .map(|bank| (&object.id, bank))
+        }))
+        .hash(&mut hasher);
+
+        b"powerups-v1".hash(&mut hasher);
+        self.powerups.hash(&mut hasher);
+        // ReadINI71551E..715720 can retain different weights for identical
+        // current text. Include the projected bits and process-resident defaults.
+        b"threat-coefficients-v1".hash(&mut hasher);
+        self.general.threat_coefficient_defaults.hash(&mut hasher);
+        self.object_list
+            .iter()
+            .map(|object| {
+                (
+                    (object.category, object.id.to_ascii_uppercase()),
+                    object.threat_coefficients(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        b"attack-cursor-disguise-v1".hash(&mut hasher);
+        self.general.attack_cursor_on_disguise.hash(&mut hasher);
+        b"allow-shrouded-subterannean-moves-v1".hash(&mut hasher);
+        self.general
+            .allow_shrouded_subterannean_moves
+            .hash(&mut hasher);
+        // InfantryTypeRead52455F retains this byte across missing/invalid
+        // reads; equal current source text may therefore evacuate differently.
+        let mut civilian_types: Vec<_> = self
+            .object_list
+            .iter()
+            .filter(|object| object.category == ObjectCategory::Infantry && object.civilian)
+            .map(|object| object.id.to_ascii_uppercase())
+            .collect();
+        if !civilian_types.is_empty() {
+            civilian_types.sort_unstable();
+            b"infantry-civilian-v1".hash(&mut hasher);
+            civilian_types.hash(&mut hasher);
+        }
+        // InfantryType ReadINI5245B8..5245F5 retains both theft bytes across
+        // invalid later reads. Flattened text alone cannot identify that state.
+        let mut theft_flags: Vec<_> = self
+            .object_list
+            .iter()
+            .filter(|object| {
+                object.category == ObjectCategory::Infantry
+                    && (object.thief || object.vehicle_thief)
+            })
+            .map(|object| {
+                (
+                    object.id.to_ascii_uppercase(),
+                    object.thief,
+                    object.vehicle_thief,
+                )
+            })
+            .collect();
+        if !theft_flags.is_empty() {
+            theft_flags.sort_unstable();
+            b"infantry-theft-flags-v1".hash(&mut hasher);
+            theft_flags.hash(&mut hasher);
+        }
+        // Firestorm's web keys (docs/en/ts-webs.md) keep their values across
+        // passes (WarheadWeb::read_pass), as the theft bytes do. Left out
+        // while no rules set them.
+        let webs = Self::by_upper_id(
+            self.warhead_entries()
+                .filter_map(|(id, warhead)| warhead.web.map(|web| (id, web))),
+        );
+        let web_immune = Self::by_upper_id(
+            self.object_list
+                .iter()
+                .filter(|object| object.is_web_immune)
+                .map(|object| (&object.id, object.category)),
+        );
+        if !webs.is_empty() || !web_immune.is_empty() || self.general.webbed_infantry.is_some() {
+            b"ts-webs-v1".hash(&mut hasher);
+            webs.hash(&mut hasher);
+            web_immune.hash(&mut hasher);
+            self.general.webbed_infantry.hash(&mut hasher);
+        }
+        // OverlayRead5FE8BE / InitTheater5FE620 retain typed history that a
+        // flattened Image key cannot recover; saved resource plans matter too.
+        self.overlay_registry.hash_configuration(&mut hasher);
+        // ObjectTypeRead5F93D5 can retain a different Voc ID for identical
+        // current text. Keep concrete type identities distinct in the hash.
+        b"object-crush-sounds-v1".hash(&mut hasher);
+        self.object_list
+            .iter()
+            .map(|object| {
+                (
+                    (object.category, object.id.to_ascii_uppercase()),
+                    &object.crush_sound,
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        // Fixed ART foundation state is not covered by the layered RULES
+        // source hash. Include retained declared/list/outline geometry, also
+        // when a later rules pass no longer authors the original custom key.
+        b"building-foundation-v1".hash(&mut hasher);
+        self.object_list
+            .iter()
+            .filter(|object| object.category == ObjectCategory::Building)
+            .map(|object| (object.id.to_ascii_uppercase(), &object.foundation))
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        // ReadOwners4750D0 retains an explicit zero RequiredHouses mask
+        // through later absent/empty reads. Current-pass source text does
+        // not encode this history; keep ordinary stock hashes unchanged.
+        let mut empty_required_houses: Vec<_> = self
+            .object_list
+            .iter()
+            .filter(|object| {
+                object.required_houses.is_empty() && object.required_houses_mask(self) == 0
+            })
+            .map(|object| (object.category, object.id.to_ascii_uppercase()))
+            .collect();
+        if !empty_required_houses.is_empty() {
+            empty_required_houses.sort_unstable();
+            b"required-houses-explicit-empty-v1".hash(&mut hasher);
+            empty_required_houses.hash(&mut hasher);
+        }
+        // Bullet46BEE0 retains this byte even when a later raw value is
+        // invalid. Equal flattened INIs can therefore have different flight
+        // damage. Preserve the previous hash domain for all-false stock rules.
+        let mut degenerating_projectiles: Vec<_> = self
+            .projectiles_iter()
+            .filter(|projectile| projectile.degenerates)
+            .map(|projectile| projectile.id.to_ascii_uppercase())
+            .collect();
+        if !degenerating_projectiles.is_empty() {
+            degenerating_projectiles.sort();
+            b"projectile-degenerates-v1".hash(&mut hasher);
+            degenerating_projectiles.hash(&mut hasher);
+        }
+        // Per-pass gates and overlapping writes can retain different tables
+        // for identical current sources.
+        b"gattling-v1".hash(&mut hasher);
+        self.object_list
+            .iter()
+            .map(|object| {
+                (
+                    (object.category, object.id.to_ascii_uppercase()),
+                    (object.is_gattling, object.gattling_stages),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        b"country-parent-v1".hash(&mut hasher);
+        // The native parent lookup scans registration order and checks Name
+        // aliases as well as IDs. These retained inputs can differ after an
+        // identical later pass, even when source_ini_hash is the same.
+        self.country_ids
+            .iter()
+            .map(|id| {
+                let country = &self.countries[id];
+                (id, &country.name, &country.parent_country)
+            })
+            .collect::<Vec<_>>()
+            .hash(&mut hasher);
+        b"country-starting-veterancy-v1".hash(&mut hasher);
+        Self::by_upper_id(
+            self.countries
+                .iter()
+                .map(|(id, country)| (id, &country.veteran_types)),
+        )
+        .hash(&mut hasher);
+        // Peers must list the same lobby colours and draw a priority alike.
+        b"skirmish-colors-v1".hash(&mut hasher);
+        self.skirmish_color_mode.hash(&mut hasher);
+        // Which plant a computer house splices is simulation state.
+        if self.ares {
+            b"ares-country-powerplants-v1".hash(&mut hasher);
+            Self::by_upper_id(
+                self.countries
+                    .iter()
+                    .map(|(id, country)| (id, &country.power_plants)),
+            )
+            .hash(&mut hasher);
+        }
+        // Which units a country's paradrop sends is simulation state, so the
+        // Ares country overrides enter the state hash alongside it.
+        if self.ares {
+            b"ares-country-paradrop-v1".hash(&mut hasher);
+            Self::by_upper_id(
+                self.countries
+                    .iter()
+                    .map(|(id, country)| (id, &country.paradrop)),
+            )
+            .hash(&mut hasher);
+        }
+        #[cfg(feature = "phobos")]
+        {
+            b"phobos-super-availability-v1".hash(&mut hasher);
+            self.phobos_super_weapon_metadata.hash(&mut hasher);
+        }
+        if self.kratos {
+            b"kratos-infantry-flh-v1".hash(&mut hasher);
+            Self::by_upper_id(
+                self.object_list
+                    .iter()
+                    .filter(|object| {
+                        object.category == ObjectCategory::Infantry && !object.fearless
+                    })
+                    .map(|object| (&object.id, object.kratos_crawling().arrays())),
+            )
+            .hash(&mut hasher);
+        }
+        if self.phobos {
+            self.parallel_ai_queues.hash_into(&mut hasher);
+            // Phobos gained-self-heal: the caps and sharing switches change
+            // how much a building heals; the pips are presentation only and
+            // `SelfHealGainType` selects the arm. Tagged so stock data adds
+            // nothing to the digest.
+            b"phobos-self-heal-v1".hash(&mut hasher);
+            self.general.infantry_gain_self_heal_cap.hash(&mut hasher);
+            self.general.units_gain_self_heal_cap.hash(&mut hasher);
+            self.general
+                .gain_self_heal_allow_multiplay_passive
+                .hash(&mut hasher);
+            self.general
+                .gain_self_heal_from_player_control
+                .hash(&mut hasher);
+            self.general.gain_self_heal_from_allies.hash(&mut hasher);
+            Self::by_upper_id(
+                self.object_list
+                    .iter()
+                    .map(|object| (&object.id, object.self_heal_gain_type)),
+            )
+            .hash(&mut hasher);
+        }
+        if self.phobos {
+            // `InfantryAutoDeploy` changes whether a computer infantryman
+            // leaves the Foot body for the deploy arm. Keep stock data out of
+            // the digest by tagging the domain only when a key resolves it.
+            if self.general.infantry_auto_deploy
+                || self
+                    .object_list
+                    .iter()
+                    .any(|object| object.infantry_auto_deploy.is_some())
+            {
+                b"phobos-infantry-auto-deploy-v1".hash(&mut hasher);
+                self.general.infantry_auto_deploy.hash(&mut hasher);
+                Self::by_upper_id(
+                    self.object_list
+                        .iter()
+                        .filter(|object| object.category == ObjectCategory::Infantry)
+                        .map(|object| (&object.id, object.infantry_auto_deploy)),
+                )
+                .hash(&mut hasher);
+            }
+        }
+        if self.phobos {
+            // Custom falling damage changes what a bridge or paradrop landing
+            // does to a surviving/damaged unit. The ratios are binary64, so
+            // hash their bits rather than the platform-formatted float.
+            b"phobos-falling-down-damage-v1".hash(&mut hasher);
+            self.combat_damage
+                .phobos_falling_down_damage
+                .to_bits()
+                .hash(&mut hasher);
+            self.combat_damage
+                .phobos_falling_down_damage_water
+                .map(f64::to_bits)
+                .hash(&mut hasher);
+            self.combat_damage
+                .phobos_falling_down_allow_emp
+                .hash(&mut hasher);
+            self.object_list
+                .iter()
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        (
+                            object.phobos_falling_down_damage.map(f64::to_bits),
+                            object.phobos_falling_down_damage_water.map(f64::to_bits),
+                            object.phobos_falling_down_allow_emp,
+                        ),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+                .hash(&mut hasher);
+        }
+        if self.phobos {
+            // Phobos custom explosion behaviour changes whether a death kills a
+            // transport's passengers or fires a building's death weapon while
+            // it is being built or sold. Fold it only when a game sets one of
+            // the defaults to false, so an unused game keeps its old hash.
+            let kill_passengers_changed = !self.general.explodes_kill_passengers
+                || self
+                    .object_list
+                    .iter()
+                    .any(|object| object.phobos_explodes_kill_passengers == Some(false));
+            let during_buildup_changed = !self.general.explodes_during_buildup
+                || self
+                    .object_list
+                    .iter()
+                    .any(|object| object.phobos_explodes_during_buildup == Some(false));
+            if kill_passengers_changed || during_buildup_changed {
+                b"phobos-explodes-customization-v1".hash(&mut hasher);
+                self.general.explodes_kill_passengers.hash(&mut hasher);
+                self.general.explodes_during_buildup.hash(&mut hasher);
+                self.object_list
+                    .iter()
+                    .map(|object| {
+                        (
+                            (object.category, object.id.to_ascii_uppercase()),
+                            (
+                                object.phobos_explodes_kill_passengers,
+                                object.phobos_explodes_during_buildup,
+                            ),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>()
+                    .hash(&mut hasher);
+            }
+            // Phobos `Parasite.AllowWaterExit` changes whether a parasite
+            // released over water can exit. Fold it only when a game sets the
+            // global or a type's key, so an unused game keeps its old hash.
+            let parasite_water_exit_changed = self.general.parasite_allow_water_exit.is_some()
+                || self
+                    .object_list
+                    .iter()
+                    .any(|object| object.phobos_parasite_allow_water_exit.is_some());
+            if parasite_water_exit_changed {
+                b"phobos-parasite-water-exit-v1".hash(&mut hasher);
+                self.general.parasite_allow_water_exit.hash(&mut hasher);
+                self.object_list
+                    .iter()
+                    .map(|object| {
+                        (
+                            (object.category, object.id.to_ascii_uppercase()),
+                            object.phobos_parasite_allow_water_exit,
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>()
+                    .hash(&mut hasher);
+            }
+        }
+        if self.ares {
+            b"ares-side-defaults-v1".hash(&mut hasher);
+            b"ares-super-availability-v1".hash(&mut hasher);
+            self.ares_super_weapon_metadata.hash(&mut hasher);
+            b"ares-weapon-ammo-v1".hash(&mut hasher);
+            Self::by_upper_id(
+                self.weapon_entries()
+                    .map(|(id, weapon)| (id, weapon.ammo_cost())),
+            )
+            .hash(&mut hasher);
+            self.object_list
+                .iter()
+                .filter(|object| !object.additional_super_weapons().is_empty())
+                .map(|object| (&object.id, object.additional_super_weapons()))
+                .collect::<Vec<_>>()
+                .hash(&mut hasher);
+            self.side_ids.hash(&mut hasher);
+            self.side_extensions.hash(&mut hasher);
+        }
+        #[cfg(feature = "phobos")]
+        {
+            b"phobos-sidebar-gdi-positions-v1".hash(&mut hasher);
+            self.side_gdi_positions.hash(&mut hasher);
+        }
+        if self.phobos {
+            b"phobos-sidebar-weeds-counter-v1".hash(&mut hasher);
+            self.side_weeds_counter.hash(&mut hasher);
+            b"phobos-radiation-types-v1".hash(&mut hasher);
+            self.radiation.radiation_types.hash(&mut hasher);
+            // The remaining global radiation values have no catalog entry of
+            // their own but change the site, its decay, its light and its
+            // damage. Hash them together so a room that only edits one of
+            // them still refuses the start.
+            b"phobos-radiation-globals-v1".hash(&mut hasher);
+            self.radiation
+                .use_global_rad_application_delay
+                .hash(&mut hasher);
+            self.radiation.duration_multiple.hash(&mut hasher);
+            self.radiation.application_delay.hash(&mut hasher);
+            self.radiation.application_delay_building.hash(&mut hasher);
+            self.radiation.level_max.hash(&mut hasher);
+            self.radiation.level_delay.hash(&mut hasher);
+            self.radiation.light_delay.hash(&mut hasher);
+            self.radiation.level_factor.to_bits().hash(&mut hasher);
+            self.radiation.light_factor.to_bits().hash(&mut hasher);
+            self.radiation.tint_factor.to_bits().hash(&mut hasher);
+            self.radiation.color.hash(&mut hasher);
+            self.radiation.site_warhead_detonate.hash(&mut hasher);
+            self.radiation.site_warhead_detonate_full.hash(&mut hasher);
+            self.radiation.has_owner.hash(&mut hasher);
+            self.radiation.has_invoker.hash(&mut hasher);
+            // Bound weapon `RadType=` names and `RadLevel=` values, by weapon
+            // ID: the map's iteration order differs between targets.
+            let mut rad_types: Vec<_> = self
+                .weapon_entries()
+                .map(|(id, weapon)| (id, &weapon.rad_type, weapon.rad_level))
+                .collect();
+            rad_types.sort_unstable_by_key(|&(id, _, _)| id);
+            rad_types.hash(&mut hasher);
+        }
+        if self.phobos {
+            // AttachEffects, their duration factors and critical hits change a
+            // match's stats, damage and animations. Hash the whole authored
+            // slice by its owning rules so two peers that differ in any field
+            // refuse the start. The catalogs carry floats whose text form is
+            // platform-stable (`serde_json`), and the per-type maps are sorted
+            // by identity so load order does not enter the digest.
+            b"phobos-attach-effect-and-crit-v1".hash(&mut hasher);
+            b"phobos-duration-firepower-globals-v1".hash(&mut hasher);
+            self.garrison_rules
+                .open_transport_damage_multiplier
+                .to_bits()
+                .hash(&mut hasher);
+            let objects: BTreeMap<(ObjectCategory, String), _> = self
+                .object_list
+                .iter()
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        (
+                            object.attach_effect_attach_types(),
+                            object.attach_effect_duration_overrides(),
+                            object.attach_effect_delays(),
+                            object.attach_effect_initial_delays(),
+                            object.attach_effect_recreation_delays(),
+                            object.open_topped_use_transport_range_modifiers(),
+                            object.open_topped_check_transport_disable_weapons(),
+                            object.occupy_damage_multiplier(),
+                            object.bunker_damage_multiplier(),
+                            object.open_topped_damage_multiplier(),
+                            object.open_transport_damage_multiplier(),
+                            object.immune_to_crit(),
+                            object.veteran_crit_chance(),
+                            object.phobos_abilities(),
+                        ),
+                    )
+                })
+                .collect();
+            let weapons: BTreeMap<String, _> = self
+                .weapon_entries()
+                .map(|(id, weapon)| {
+                    (
+                        id.to_ascii_uppercase(),
+                        (
+                            &weapon.attach_effect_required_types,
+                            &weapon.attach_effect_disallowed_types,
+                            &weapon.attach_effect_required_groups,
+                            &weapon.attach_effect_disallowed_groups,
+                            &weapon.attach_effect_required_min_counts,
+                            &weapon.attach_effect_required_max_counts,
+                            &weapon.attach_effect_disallowed_min_counts,
+                            &weapon.attach_effect_disallowed_max_counts,
+                            weapon.attach_effect_check_on_firer,
+                            weapon.attach_effect_ignore_from_same_source,
+                            weapon.attach_effect_required_any,
+                            weapon.attach_effect_disallowed_any,
+                            weapon.attach_effect_required_houses,
+                            weapon.attach_effect_disallowed_houses,
+                            weapon.attach_effect_same_source_only,
+                            &weapon.attach_effect,
+                        ),
+                    )
+                })
+                .collect();
+            let warheads: BTreeMap<String, _> = self
+                .warhead_entries()
+                .map(|(id, warhead)| {
+                    (
+                        id.to_ascii_uppercase(),
+                        (
+                            &warhead.crit,
+                            &warhead.attach_effect,
+                            warhead.affects_ground,
+                            warhead.affects_air,
+                            warhead.effects_require_verses,
+                            warhead.apply_per_target_effects_on_detonate,
+                        ),
+                    )
+                })
+                .collect();
+            let countries: BTreeMap<String, _> = self
+                .countries
+                .iter()
+                .map(|(id, country)| {
+                    (
+                        id.to_ascii_uppercase(),
+                        (
+                            &country.attach_effect_attach_types,
+                            &country.attach_effect_duration_overrides,
+                            &country.attach_effect_delays,
+                            &country.attach_effect_initial_delays,
+                            &country.attach_effect_recreation_delays,
+                            country.attach_effect_attach_on_owner_change,
+                            country.disguise_blinking_visibility,
+                        ),
+                    )
+                })
+                .collect();
+            let state = (
+                &self.attach_effect_types,
+                self.attach_effect_globals,
+                &self.crit_globals,
+                objects,
+                weapons,
+                warheads,
+                countries,
+            );
+            match serde_json::to_vec(&state) {
+                Ok(bytes) => bytes.hash(&mut hasher),
+                Err(error) => {
+                    log::warn!("Phobos AttachEffect rules do not serialize: {error}");
+                    b"unserializable".hash(&mut hasher);
+                }
+            }
+        }
+        // Shield keys change what a match plays, so a game that authored one
+        // hashes them. A stock game keeps the original digest.
+        let shield_used = !self.shield_types.is_empty()
+            || self.shield_globals != crate::rules::phobos_shields::ShieldGlobals::default()
+            || self
+                .object_list
+                .iter()
+                .any(|object| object.shield_type().is_some());
+        if shield_used {
+            b"phobos-shield-types-v1".hash(&mut hasher);
+            self.shield_types.hash(&mut hasher);
+            self.shield_globals.apply_armor_mult.hash(&mut hasher);
+            self.shield_globals
+                .condition_yellow
+                .to_bits()
+                .hash(&mut hasher);
+            self.shield_globals
+                .condition_red
+                .to_bits()
+                .hash(&mut hasher);
+            self.shield_globals.pips.hash(&mut hasher);
+            self.shield_globals.pips_building.hash(&mut hasher);
+            self.shield_globals.pips_background.hash(&mut hasher);
+            self.shield_globals.pips_building_empty.hash(&mut hasher);
+            // Bound techno `ShieldType=` names, in registry order.
+            self.object_list
+                .iter()
+                .map(|object| (&object.id, object.shield_type()))
+                .collect::<Vec<_>>()
+                .hash(&mut hasher);
+        }
+        // A warhead's shield overrides and the global decloak fallback change
+        // damage and cloak outcomes. Hash each only when it leaves the stock
+        // value, so a stock game keeps its original digest.
+        let shield_warheads = Self::by_upper_id(
+            self.warhead_entries()
+                .filter(|(_, warhead)| {
+                    warhead.shield != crate::rules::phobos_shields::ShieldWarheadRules::default()
+                })
+                .map(|(id, warhead)| (id, &warhead.shield)),
+        );
+        if !shield_warheads.is_empty() {
+            b"phobos-shield-warheads-v1".hash(&mut hasher);
+            shield_warheads.hash(&mut hasher);
+        }
+        if !self.general.decloak_damaged_targets {
+            b"phobos-decloak-damaged-targets-v1".hash(&mut hasher);
+            false.hash(&mut hasher);
+        }
+        // The targeting over-optimisation switch decides which target a walk
+        // takes, so it is part of the match's identity — but only while Phobos
+        // plays: with the switch off the key changes nothing, and a stock game
+        // hashes nothing.
+        if self.phobos && self.general.disable_overoptimization_in_targeting {
+            b"phobos-disable-overoptimization-in-targeting-v1".hash(&mut hasher);
+            true.hash(&mut hasher);
+        }
+        // The fixed precision changes what every repair tick charges, so a game
+        // that switches it on is a different match. With the key off the hook's
+        // own integer fallback plays, which the Phobos part already covers.
+        if self.phobos && self.general.fix_repair_step_cost {
+            b"phobos-fix-repair-step-cost-v1".hash(&mut hasher);
+            true.hash(&mut hasher);
+        }
+        // With Phobos playing the moving check defaults off, so both values
+        // change who takes a mission in motion; tag the domain either way.
+        if self.phobos {
+            b"phobos-ready-to-next-mission-moving-check-v1".hash(&mut hasher);
+            self.general
+                .ready_to_next_mission_moving_check
+                .hash(&mut hasher);
+            // ApproachTarget.PursuitTarget and StopWhenInRange change where a
+            // mover ends up and when it stops; hash only authored values so a
+            // Phobos game without them keeps its earlier digest.
+            let approach_targets: BTreeMap<
+                (crate::rules::object_type::ObjectCategory, String),
+                _,
+            > = self
+                .object_list
+                .iter()
+                .filter(|object| {
+                    object.approach_target_pursuit_target()
+                        || object.approach_target_stop_when_in_range().is_some()
+                })
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        (
+                            object.approach_target_pursuit_target(),
+                            object.approach_target_stop_when_in_range(),
+                        ),
+                    )
+                })
+                .collect();
+            if self.general.approach_target_stop_when_in_range || !approach_targets.is_empty() {
+                b"phobos-approach-target-v1".hash(&mut hasher);
+                self.general
+                    .approach_target_stop_when_in_range
+                    .hash(&mut hasher);
+                approach_targets.hash(&mut hasher);
+            }
+        }
+        // Placement preview is drawing-only, but its authored rules are part
+        // of the match's identity while Phobos plays. Keep a stock game out of
+        // the digest: only hash a non-default global or a building that
+        // authored one of the per-type keys.
+        let placement_preview_changed = !self.placement_preview_globals.is_default()
+            || self.object_list.iter().any(|object| {
+                object.category == crate::rules::object_type::ObjectCategory::Building
+                    && (object.placement_preview() != true
+                        || object.placement_preview_shape().is_some()
+                        || object.placement_preview_shape_frame().is_some()
+                        || object.placement_preview_offset() != [0, -15, 1]
+                        || !object.placement_preview_remap()
+                        || object.placement_preview_palette().is_some()
+                        || object.placement_preview_translucency().is_some())
+            });
+        if self.phobos && placement_preview_changed {
+            b"phobos-placement-preview-v1".hash(&mut hasher);
+            self.placement_preview_globals.hash(&mut hasher);
+            self.object_list
+                .iter()
+                .filter(|object| {
+                    object.category == crate::rules::object_type::ObjectCategory::Building
+                })
+                .map(|object| {
+                    (
+                        &object.id,
+                        object.placement_preview(),
+                        object.placement_preview_shape(),
+                        object.placement_preview_shape_frame(),
+                        object.placement_preview_offset(),
+                        object.placement_preview_remap(),
+                        object.placement_preview_palette(),
+                        object.placement_preview_translucency(),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .hash(&mut hasher);
+        }
+        let digital_used = !self.digital_display_types.types().is_empty()
+            || self.digital_display_globals
+                != crate::rules::digital_display::DigitalDisplayGlobals::default()
+            || self.object_list.iter().any(|object| {
+                !object.digital_display_types().is_empty()
+                    || object.digital_display_disable()
+                    || object.digital_display_health_fake_at_disguise().is_some()
+            });
+        if digital_used {
+            b"phobos-digital-display-v1".hash(&mut hasher);
+            self.digital_display_types.hash(&mut hasher);
+            self.digital_display_globals.hash(&mut hasher);
+            self.object_list
+                .iter()
+                .map(|object| {
+                    (
+                        &object.id,
+                        object.digital_display_types(),
+                        object.digital_display_disable(),
+                        object.digital_display_health_fake_at_disguise(),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .hash(&mut hasher);
+        }
+        // Phobos `[General] BuildingStartFacing[.Random]` and a BuildingType's
+        // `StartFacing[.Random]` decide the direction a new building appears
+        // in, so they are part of the match's identity while Phobos plays.
+        // A stock game that authors none of them hashes nothing.
+        let building_start_facing_changed = self.general.building_start_facing != 0
+            || self.general.building_start_facing_random
+            || self.object_list.iter().any(|object| {
+                object.category == crate::rules::object_type::ObjectCategory::Building
+                    && (object.start_facing().is_some() || object.start_facing_random().is_some())
+            });
+        if self.phobos && building_start_facing_changed {
+            b"phobos-building-start-facing-v1".hash(&mut hasher);
+            self.general.building_start_facing.hash(&mut hasher);
+            self.general.building_start_facing_random.hash(&mut hasher);
+            self.object_list
+                .iter()
+                .filter(|object| {
+                    object.category == crate::rules::object_type::ObjectCategory::Building
+                })
+                .map(|object| {
+                    (
+                        &object.id,
+                        object.start_facing(),
+                        object.start_facing_random(),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .hash(&mut hasher);
+        }
+        if self.object_list.iter().any(|object| {
+            object.health_bar_permanent()
+                || object.health_bar_hide()
+                || object.health_bar_hide_pips()
+                || object.health_bar_permanent_pip_scale()
+        }) {
+            b"phobos-health-bar-v1".hash(&mut hasher);
+            self.object_list
+                .iter()
+                .map(|object| {
+                    (
+                        &object.id,
+                        object.health_bar_permanent(),
+                        object.health_bar_hide(),
+                        object.health_bar_hide_pips(),
+                        object.health_bar_permanent_pip_scale(),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .hash(&mut hasher);
+        }
+        self.object_list
+            .iter()
+            .filter(|object| object.category == ObjectCategory::Building)
+            .map(|object| (object.id.to_ascii_uppercase(), object.building_upgrade()))
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        // Phobos AutoDeath and PassengerDeletion change when a unit dies or
+        // what a transport does to its passengers. Their per-type settings and
+        // the four AutoDeath globals join the digest only when a type uses the
+        // chain, so a stock game keeps its old hash.
+        if self
+            .object_list
+            .iter()
+            .any(|object| object.phobos_auto_death().behavior.is_some())
+        {
+            b"phobos-auto-death-v1".hash(&mut hasher);
+            self.object_list
+                .iter()
+                .map(|object| (&object.id, object.phobos_auto_death()))
+                .collect::<BTreeMap<_, _>>()
+                .hash(&mut hasher);
+            (
+                self.combat_damage.auto_death_allow_limboed,
+                self.combat_damage.auto_death_technos_exist_allow_limboed,
+                self.combat_damage
+                    .auto_death_technos_dont_exist_allow_limboed,
+                self.combat_damage
+                    .auto_death_on_owner_change_ignore_revert_on_exit,
+            )
+                .hash(&mut hasher);
+        }
+        if self
+            .object_list
+            .iter()
+            .any(|object| object.phobos_passenger_deletion().is_some())
+        {
+            b"phobos-passenger-deletion-v1".hash(&mut hasher);
+            for object in &self.object_list {
+                let Some(settings) = object.phobos_passenger_deletion() else {
+                    continue;
+                };
+                object.id.hash(&mut hasher);
+                settings.rate.hash(&mut hasher);
+                settings.rate_size_multiply.hash(&mut hasher);
+                settings.use_cost_as_rate.hash(&mut hasher);
+                settings.cost_multiplier.to_bits().hash(&mut hasher);
+                settings.cost_rate_cap.hash(&mut hasher);
+                settings.allowed_houses.bits().hash(&mut hasher);
+                settings.dont_score.hash(&mut hasher);
+                settings.soylent.hash(&mut hasher);
+                settings.soylent_multiplier.to_bits().hash(&mut hasher);
+                settings.soylent_allowed_houses.bits().hash(&mut hasher);
+                settings.display_soylent.hash(&mut hasher);
+                settings.display_soylent_to_houses.bits().hash(&mut hasher);
+                settings.display_soylent_offset.hash(&mut hasher);
+                settings.report_sound.hash(&mut hasher);
+                settings.anim.hash(&mut hasher);
+                settings.under_emp.hash(&mut hasher);
+            }
+        }
+        // The process registry is admitted only when its retained capability
+        // matches this binary. Include that immutable build identity even if
+        // the selected INIs contain no extension keys. The `false` held the
+        // retired `ares` build feature and keeps a released game's hash.
+        b"rules-build-compatibility-v1".hash(&mut hasher);
+        false.hash(&mut hasher);
+        // The game's Ares switch: two peers or a replay with the same layers
+        // but another `ares.mix` answer play different games. Folded only
+        // when Ares plays, so a stock game's hash stays as it was.
+        if self.ares {
+            b"ares-plays-v1".hash(&mut hasher);
+        }
+        if self.ares {
+            b"ares-global-controls-v1".hash(&mut hasher);
+            self.ares_global_controls.hash(&mut hasher);
+            b"ares-factory-owners-v1".hash(&mut hasher);
+            self.object_list
+                .iter()
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        object.factory_owners_hash_state(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+                .hash(&mut hasher);
+            // A previous Process can retain this manual-action policy even
+            // when the current source stack contains only invalid tokens.
+            b"ares-no-manual-fire-v1".hash(&mut hasher);
+            self.object_list
+                .iter()
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        object.no_manual_fire(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+                .hash(&mut hasher);
+            // ObjectType IgnoresFirestorm=, which only the Ares firestorm
+            // walls read; folded only once a type sets it.
+            let ignores_firestorm = self
+                .object_list
+                .iter()
+                .filter(|object| object.ignores_firestorm)
+                .map(|object| (object.category, object.id.to_ascii_uppercase()))
+                .collect::<std::collections::BTreeSet<_>>();
+            if !ignores_firestorm.is_empty() {
+                b"ares-ignores-firestorm-v1".hash(&mut hasher);
+                ignores_firestorm.hash(&mut hasher);
+            }
+            b"ares-keep-alive-v1".hash(&mut hasher);
+            let influence_types = self
+                .object_list
+                .iter()
+                .filter(|object| {
+                    object.designator_range().is_some()
+                        || object.inhibitor_range().is_some()
+                        || object.hunter_seeker_ignored()
+                })
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        (
+                            object.designator_range(),
+                            object.inhibitor_range(),
+                            object.hunter_seeker_ignored(),
+                        ),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !influence_types.is_empty() {
+                b"ares-sw-influence-types-v2".hash(&mut hasher);
+                influence_types.hash(&mut hasher);
+            }
+            let chronoshift = self
+                .object_list
+                .iter()
+                .filter(|object| object.ares_chronoshift() != Default::default())
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        object.ares_chronoshift(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !chronoshift.is_empty() {
+                b"ares-chronoshift-types-v1".hash(&mut hasher);
+                chronoshift.hash(&mut hasher);
+            }
+            self.object_list
+                .iter()
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        object.keep_alive(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+                .hash(&mut hasher);
+            let conversions = self
+                .object_list
+                .iter()
+                .filter_map(|object| {
+                    object
+                        .script_conversion()
+                        .map(|target| ((object.category, object.id.to_ascii_uppercase()), target))
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !conversions.is_empty() {
+                b"ares-script-conversion-v1".hash(&mut hasher);
+                conversions.hash(&mut hasher);
+            }
+            let surface_conversions = self
+                .object_list
+                .iter()
+                .filter_map(|object| {
+                    let targets = (
+                        object.surface_conversion(true),
+                        object.surface_conversion(false),
+                    );
+                    (targets.0.is_some() || targets.1.is_some())
+                        .then(|| ((object.category, object.id.to_ascii_uppercase()), targets))
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !surface_conversions.is_empty() {
+                b"ares-surface-conversion-v1".hash(&mut hasher);
+                surface_conversions.hash(&mut hasher);
+            }
+            let turn_overrides = self
+                .object_list
+                .iter()
+                .filter_map(|object| {
+                    object
+                        .turret_rot_override()
+                        .map(|rate| ((object.category, object.id.to_ascii_uppercase()), rate))
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !turn_overrides.is_empty() {
+                b"ares-secondary-turn-rate-v1".hash(&mut hasher);
+                turn_overrides.hash(&mut hasher);
+            }
+        }
+        // Equal flattened INIs may have different retained group lists.
+        self.ares_prerequisites.hash(&mut hasher);
+        b"retained-armor-bindings-and-ares-versus-v1".hash(&mut hasher);
+        self.ares_armors.hash(&mut hasher);
+        self.object_list
+            .iter()
+            .map(|object| {
+                (
+                    (object.category, object.id.to_ascii_uppercase()),
+                    object.armor_id(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        Self::by_upper_id(
+            self.terrain_object_types
+                .iter()
+                .map(|(name, terrain)| (name, terrain.armor_id())),
+        )
+        .hash(&mut hasher);
+        if self.phobos() {
+            // TerrainTypeExt::LoadFromINI retains these across Process calls.
+            // They change spawner placement, particle births and RNG draws.
+            b"phobos-retained-ore-spawners-v2".hash(&mut hasher);
+            Self::by_upper_id(
+                self.terrain_object_types
+                    .iter()
+                    .map(|(name, terrain)| (name, &terrain.spawns_tiberium_ext)),
+            )
+            .hash(&mut hasher);
+        }
+        // TerrainTypeReadINI71DEA0 retains post-read writes and ReadInt
+        // defaults across Process calls. Equal current text can admit
+        // different Strength, Logic members, targets or occupation, so identify
+        // the effective fields as well as the current source layers.
+        b"terrain-strength-logic-targeting-occupation-and-foundation-v6".hash(&mut hasher);
+        Self::by_upper_id(self.terrain_object_types.iter().map(|(name, terrain)| {
+            (
+                name,
+                (
+                    terrain.strength,
+                    terrain.is_logic(),
+                    terrain.legal_target,
+                    terrain.raw_occupation_bits(false),
+                    terrain.raw_occupation_bits(true),
+                    terrain.foundation.as_str(),
+                    terrain.has_occupy_list(),
+                ),
+            )
+        }))
+        .hash(&mut hasher);
+        Self::by_upper_id(
+            self.warhead_entries()
+                .map(|(name, warhead)| (name, warhead.ares_verses_hash_state())),
+        )
+        .hash(&mut hasher);
+
+        if self.ares {
+            // TypeExt bounty values and the attacker's enable bit are gameplay
+            // inputs; display-only overrides do not enter this map or its hash.
+            let bounty = self
+                .object_list
+                .iter()
+                .filter(|object| object.bounty_rules().has_gameplay_configuration())
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        object.bounty_rules(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !bounty.is_empty() {
+                b"ares-bounty-rules-v1".hash(&mut hasher);
+                bounty.hash(&mut hasher);
+            }
+            // Ares TypeExt driver fields retain earlier successful reads even
+            // when the merged text contains later invalid/empty values.
+            let drivers = self
+                .object_list
+                .iter()
+                .filter(|object| {
+                    object.driver_rules() != &crate::rules::ares_driver::DriverTypeRules::default()
+                        || object.vehicle_thief_sound(false).is_some()
+                        || object.vehicle_thief_sound(true).is_some()
+                })
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        (
+                            object.driver_rules(),
+                            object.vehicle_thief_sound(false),
+                            object.vehicle_thief_sound(true),
+                        ),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !drivers.is_empty() {
+                b"ares-driver-rules-v1".hash(&mut hasher);
+                drivers.hash(&mut hasher);
+            }
+            let aircraft_crash_overrides = self
+                .object_list
+                .iter()
+                .filter_map(|object| {
+                    object
+                        .aircraft_crashable_override()
+                        .map(|value| ((object.category, object.id.to_ascii_uppercase()), value))
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !aircraft_crash_overrides.is_empty() {
+                b"ares-aircraft-crashable-v1".hash(&mut hasher);
+                aircraft_crash_overrides.hash(&mut hasher);
+            }
+            // TypeExt IronCurtain.Modifier/ForceShield.Modifier scale every
+            // curtain TechnoClass::IronCurtain (hook 70E2B0) applies.
+            let curtain_modifiers = self
+                .object_list
+                .iter()
+                .filter(|object| object.ares_curtain_modifiers() != [NativeF64Bits::ONE; 2])
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        object.ares_curtain_modifiers(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !curtain_modifiers.is_empty() {
+                b"ares-curtain-modifiers-v1".hash(&mut hasher);
+                curtain_modifiers.hash(&mut hasher);
+            }
+            let cloak_power = self
+                .object_list
+                .iter()
+                .filter(|object| {
+                    object.cloak_power()
+                        != &crate::rules::ares_cloak_power::CloakPowerTypeRules::default()
+                })
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        object.cloak_power(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !cloak_power.is_empty() {
+                b"ares-cloak-power-rules-v1".hash(&mut hasher);
+                cloak_power.hash(&mut hasher);
+            }
+            // TypeExt BuildTime.*, FactoryPlant.Multiplier and cloning
+            // decide build times, prices and clones.
+            let production = self
+                .object_list
+                .iter()
+                .filter(|object| {
+                    object.ares_production()
+                        != &crate::rules::ares_production::ProductionTypeRules::default()
+                })
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        object.ares_production(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !production.is_empty() {
+                b"ares-production-rules-v1".hash(&mut hasher);
+                production.hash(&mut hasher);
+            }
+            // TypeExt Experience.*/Promote.* and BuildingTypeExt Academy.*
+            // decide who gains experience and what a promotion converts to.
+            let veterancy = self
+                .object_list
+                .iter()
+                .filter(|object| {
+                    object.ares_veterancy()
+                        != &crate::rules::ares_veterancy::VeterancyTypeRules::default()
+                        || object.academy()
+                            != &crate::rules::ares_veterancy::AcademyTypeRules::default()
+                })
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        (object.ares_veterancy(), object.academy()),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !veterancy.is_empty() || self.ares_veterancy().veteran_flash_timer() != 0 {
+                b"ares-veterancy-rules-v1".hash(&mut hasher);
+                veterancy.hash(&mut hasher);
+                self.ares_veterancy().hash(&mut hasher);
+            }
+            // BuildingTypeExt rubble, repair and garrison keys.
+            let building_type_ext = self
+                .object_list
+                .iter()
+                .filter(|object| {
+                    object.building_type_ext()
+                        != &crate::rules::ares_building_type::BuildingTypeExtRules::default()
+                })
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        object.building_type_ext(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            let building_globals = self.ares_building_globals();
+            if !building_type_ext.is_empty()
+                || building_globals
+                    != &crate::rules::ares_building_type::BuildingGlobalRules::default()
+            {
+                b"ares-building-type-ext-rules-v1".hash(&mut hasher);
+                building_type_ext.hash(&mut hasher);
+                building_globals.hash(&mut hasher);
+            }
+            let crews = self
+                .object_list
+                .iter()
+                .filter(|object| {
+                    object.crew_rules() != &crate::rules::ares_crew::CrewTypeRules::default()
+                })
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        object.crew_rules(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !crews.is_empty() {
+                b"ares-survivor-rules-v1".hash(&mut hasher);
+                crews.hash(&mut hasher);
+            }
+            b"ares-emp-rules-v1".hash(&mut hasher);
+            self.emp_sparkles.hash(&mut hasher);
+            self.object_list
+                .iter()
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        (
+                            object.emp_rules(),
+                            object.promotion_abilities(),
+                            object.self_attach_effect(),
+                            object.cloak_allowed(),
+                        ),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+                .hash(&mut hasher);
+            Self::by_upper_id(
+                self.warhead_entries()
+                    .map(|(name, wh)| (name, wh.ares_rules())),
+            )
+            .hash(&mut hasher);
+        }
+
+        // UnitType747734 retains CarriesCrate across later absent/invalid
+        // keys; equal current source text can still mean different cargo.
+        self.object_list
+            .iter()
+            .filter(|object| object.category == ObjectCategory::Vehicle)
+            .map(|object| (object.id.to_ascii_uppercase(), object.carries_crate()))
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        // Global construction order changes which category106 mutates when
+        // IDs coincide. Current TechLevels can also differ after retained
+        // default reads even when the compatibility INI is identical.
+        b"native-techno-type-order-and-tech-level-v1".hash(&mut hasher);
+        self.native_techno_type_order.hash(&mut hasher);
+        for (category, id, handle) in &self.native_techno_type_order {
+            (category, id).hash(&mut hasher);
+            handle
+                .map(|handle| self.object_by_handle(handle).tech_level)
+                .hash(&mut hasher);
+        }
+        // A continued Rules process can retain a different BuildingType+EBC
+        // for the same current source stack. Hash the effective projection.
+        self.object_list
+            .iter()
+            .filter(|object| object.category == ObjectCategory::Building)
+            .map(|object| (object.id.to_ascii_uppercase(), object.target_coord_offset()))
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        // Process-resident Gravity and Weapon postpass results can differ for
+        // identical current source stacks because earlier passes retained them.
+        self.general.gravity.hash(&mut hasher);
+        self.general.tree_strength.hash(&mut hasher);
+        self.general.infantry_repair_step.hash(&mut hasher);
+        self.general.unit_repair_rate.to_bits().hash(&mut hasher);
+        self.general.charge_to_drain_ratio.hash(&mut hasher);
+        self.general
+            .infantry_repair_rate
+            .to_bits()
+            .hash(&mut hasher);
+        self.general.wind_direction.hash(&mut hasher);
+        self.general.parachute_max_fall_rate.hash(&mut hasher);
+        self.general.no_parachute_max_fall_rate.hash(&mut hasher);
+        self.general.detail.hash(&mut hasher);
+        [
+            self.general.extra_unit_light,
+            self.general.extra_infantry_light,
+            self.general.extra_aircraft_light,
+        ]
+        .hash(&mut hasher);
+        self.general.ambient_change_rate_nonzero.hash(&mut hasher);
+        self.general
+            .ambient_change_interval_frames
+            .hash(&mut hasher);
+        self.general.ambient_change_step.hash(&mut hasher);
+        self.general.prism_support.hash(&mut hasher);
+        // These current-default inputs survive a process registry handoff.
+        self.general.ion_cannon_damage.hash(&mut hasher);
+        self.general.spotlight.hash(&mut hasher);
+        if self.ares {
+            let extensions: Vec<_> = self
+                .object_list
+                .iter()
+                .filter(|object| {
+                    object.has_spotlight || object.spotlight_rules() != Default::default()
+                })
+                .map(|object| {
+                    (
+                        object.category,
+                        &object.id,
+                        object.has_spotlight,
+                        object.spotlight_rules(),
+                    )
+                })
+                .collect();
+            if !extensions.is_empty() {
+                b"ares-spotlight-type-v1".hash(&mut hasher);
+                extensions.hash(&mut hasher);
+            }
+        }
+        self.object_list
+            .iter()
+            .filter(|o| o.category == ObjectCategory::Building)
+            .map(|o| (&o.id, o.has_spotlight))
+            .collect::<Vec<_>>()
+            .hash(&mut hasher);
+        self.general.ion_blast_anim.hash(&mut hasher);
+        self.general.ion_beam_anim.hash(&mut hasher);
+        self.bridge_warheads.ion_cannon_name.hash(&mut hasher);
+        // Earlier Rules passes retain these signed divisors even when the
+        // current source stack omits them; sale crew and its RNG consumers
+        // must not be presented as the same effective configuration.
+        self.general.allied_survivor_divisor.hash(&mut hasher);
+        self.general.soviet_survivor_divisor.hash(&mut hasher);
+        self.general.third_survivor_divisor.hash(&mut hasher);
+        self.general.maximum_cheer_rate.hash(&mut hasher);
+        self.general.comp_easy_bonus.hash(&mut hasher);
+        self.general.patrol_scan_minutes.hash(&mut hasher);
+        if self.general.shroud_grow || self.general.shroud_rate != default_shroud_rate() {
+            b"shroud-growth-controls-v1".hash(&mut hasher);
+            self.general.shroud_grow.hash(&mut hasher);
+            self.general.shroud_rate.hash(&mut hasher);
+        }
+        if self.general.fog_rate != default_fog_rate() {
+            b"fog-regrowth-rate-v1".hash(&mut hasher);
+            self.general.fog_rate.hash(&mut hasher);
+        }
+        // Earlier Process passes can retain these despite identical current text.
+        if self.general.drop_zone_anim.is_some() || self.general.drop_zone_radius != 1024 {
+            b"drop-zone-controls-v1".hash(&mut hasher);
+            self.general.drop_zone_anim.hash(&mut hasher);
+            self.general.drop_zone_radius.hash(&mut hasher);
+        }
+        // An earlier Process pass can retain Behind past an absent key.
+        if self.general.behind.is_some() {
+            b"behind-anim-v1".hash(&mut hasher);
+            self.general.behind.hash(&mut hasher);
+        }
+        // CanBeHidden is read from ART (0x007121EB), outside the source INI
+        // hash; it decides which objects construct the Behind anim.
+        self.object_list
+            .iter()
+            .map(|o| (&o.id, o.can_be_hidden))
+            .collect::<Vec<_>>()
+            .hash(&mut hasher);
+        // So is Palette= (0x0071582B); DestructionEffects gives a custom
+        // palette type's DestroyAnim its scheme (0x00441D2F).
+        self.object_list
+            .iter()
+            .filter(|o| o.custom_palette_name().is_some())
+            .map(|o| (&o.id, o.custom_palette_name()))
+            .collect::<Vec<_>>()
+            .hash(&mut hasher);
+        self.general.default_mirage_disguises.hash(&mut hasher);
+        self.general.infantry_disguises.hash(&mut hasher);
+        if self
+            .general
+            .secret_lab_choices
+            .iter()
+            .any(|list| !list.is_empty())
+        {
+            b"secret-production-choices-v1".hash(&mut hasher);
+            self.general.secret_lab_choices.hash(&mut hasher);
+        }
+        for building in self
+            .object_list
+            .iter()
+            .filter(|object| object.category == ObjectCategory::Building)
+        {
+            if building.secret_lab() != &crate::rules::secret_lab::SecretLabRules::default() {
+                b"secret-lab-type-v1".hash(&mut hasher);
+                building.id.hash(&mut hasher);
+                building.secret_lab().hash(&mut hasher);
+            }
+        }
+        self.general.infantry_blink_disguise_time.hash(&mut hasher);
+        let nominal_types = self
+            .object_list
+            .iter()
+            .filter(|object| object.nominal())
+            .map(|object| ((object.category, object.id.to_ascii_uppercase()), true))
+            .collect::<BTreeMap<_, _>>();
+        if !nominal_types.is_empty() {
+            b"retained-type-nominal-v1".hash(&mut hasher);
+            nominal_types.hash(&mut hasher);
+        }
+        // The native type reader retains these flags through missing keys
+        // and later process passes. Equal current source text can therefore
+        // yield different disguise admission, reveal and observer behavior.
+        b"retained-type-disguise-v1".hash(&mut hasher);
+        self.object_list
+            .iter()
+            .map(|object| {
+                (
+                    (object.category, object.id.to_ascii_uppercase()),
+                    (
+                        object.can_disguise,
+                        object.perma_disguise,
+                        object.detect_disguise,
+                        object.disguise_when_still,
+                    ),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        // The ordered Rules processor retains these references through
+        // missing keys and later passes: each TechnoType's
+        // (`TechnoTypeReferences`), ShrapnelWeapon +2B4, SuperWeapon
+        // WeaponType +9C and AuxBuilding +C8, the WeaponType anims and
+        // AttachedParticleSystem, ParticleType and VoxelAnimType references,
+        // Warhead DebrisTypes, the AnimTypes' fixed-ART references and the
+        // RulesClass Type pointers and lists. RulesClass also keeps the crate
+        // and rocket blocks across Process calls, their scalars across
+        // Full_Init's reset.
+        // AircraftTypeSave41CE90/Load41CE20 retain this pair independently
+        // of final source text. Native ComputeCRC41CDB0 omits it; this is
+        // VERA's complete simulation configuration identity, not that CRC.
+        b"aircraft-trailer-v1".hash(&mut hasher);
+        Self::by_upper_id(
+            self.object_list
+                .iter()
+                .filter(|object| object.category == ObjectCategory::Aircraft)
+                .map(|object| (&object.id, object.aircraft_trailer())),
+        )
+        .hash(&mut hasher);
+        b"retained-type-references-v3".hash(&mut hasher);
+        self.object_list
+            .iter()
+            .map(|object| {
+                (
+                    (object.category, object.id.to_ascii_uppercase()),
+                    (
+                        (
+                            &object.image,
+                            &object.death_weapon,
+                            &object.deploys_into,
+                            &object.occupy_weapon,
+                            &object.elite_occupy_weapon,
+                            &object.undeploys_into,
+                            &object.powers_unit,
+                            &object.free_unit,
+                            &object.to_overlay,
+                        ),
+                        (
+                            &object.dock,
+                            &object.unloading_class,
+                            &object.deploying_anim,
+                            &object.enslaves,
+                            &object.spawns,
+                            &object.explosion_anims,
+                            &object.destroy_anims,
+                            &object.dead_bodies,
+                        ),
+                        (
+                            &object.natural_particle_system,
+                            &object.refinery_smoke_particle_system,
+                            &object.damage_particle_systems,
+                            &object.destroy_particle_systems,
+                            &object.debris_types,
+                            &object.debris_anims,
+                        ),
+                    ),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        Self::by_upper_id(
+            self.projectile_entries()
+                .map(|(id, projectile)| (id, &projectile.shrapnel_weapon)),
+        )
+        .hash(&mut hasher);
+        let airburst_weapons =
+            Self::by_upper_id(self.projectile_entries().filter_map(|(id, projectile)| {
+                projectile
+                    .airburst_weapon
+                    .as_ref()
+                    .map(|weapon| (id, weapon))
+            }));
+        if !airburst_weapons.is_empty() {
+            b"airburst-weapons-v1".hash(&mut hasher);
+            airburst_weapons.hash(&mut hasher);
+        }
+        // A later invalid raw token retains BulletType+294. Equal flattened
+        // INIs can therefore differ in the child-fan and parent-cluster gates.
+        let airburst_flags = self
+            .projectile_entries()
+            .filter(|(_, projectile)| projectile.airburst)
+            .map(|(id, _)| id.to_ascii_uppercase())
+            .collect::<std::collections::BTreeSet<_>>();
+        if !airburst_flags.is_empty() {
+            b"airburst-retained-flag-v1".hash(&mut hasher);
+            airburst_flags.hash(&mut hasher);
+        }
+        // Ares BulletTypeExt keys: solidity, trenches and launch scatter.
+        if self.ares {
+            let bullet_type_ext = self
+                .projectile_entries()
+                .filter(|(_, projectile)| {
+                    projectile.bullet_type_ext
+                        != crate::rules::ares_bullet_type::BulletTypeExtRules::default()
+                })
+                .map(|(id, projectile)| (id.to_ascii_uppercase(), &projectile.bullet_type_ext))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            if !bullet_type_ext.is_empty() {
+                b"ares-bullet-type-ext-v1".hash(&mut hasher);
+                bullet_type_ext.hash(&mut hasher);
+            }
+        }
+        // Phobos airburst/splits inputs. Defaults leave the stock hash
+        // unchanged; any authored value must invalidate a save.
+        {
+            let phobos_projectiles =
+                Self::by_upper_id(self.projectile_entries().filter_map(|(id, projectile)| {
+                    let value = &projectile.phobos_airburst;
+                    let authored = value
+                        != &crate::rules::phobos_airburst::PhobosAirburstType::default()
+                        || projectile.cluster_scatter_min != 0x100
+                        || projectile.cluster_scatter_max != 0x200
+                        || projectile.bullet_type_ext.ballistic_scatter_min.is_some()
+                        || projectile.bullet_type_ext.ballistic_scatter_max.is_some()
+                        || projectile.authored_gravity().is_some()
+                        || projectile.shrapnel_affects_ground.is_some()
+                        || projectile.shrapnel_affects_buildings.is_some()
+                        || projectile.shrapnel_ignore_hit_buildings.is_some()
+                        || projectile.shrapnel_use_weapon_targeting.is_some()
+                        || projectile
+                            .shrapnel_obey_warhead_trigger_conditions
+                            .is_some();
+                    authored.then(|| {
+                        let fields = (
+                            (
+                                value.splits,
+                                value.airburst_spread.to_bits(),
+                                value.retarget_accuracy.to_bits(),
+                                value.retarget_self,
+                                value.retarget_self_probability.to_bits(),
+                            ),
+                            (
+                                value.around_target,
+                                value.airburst_use_cluster,
+                                value.airburst_random_clusters,
+                                value.airburst_target_as_source,
+                                value.airburst_target_as_source_skip_height,
+                            ),
+                            (
+                                value.splits_targeting_distance,
+                                value.splits_targeting_distance_cylindrical,
+                                value.splits_allow_repeat_targets,
+                                value.splits_target_cell_range,
+                                value.splits_use_weapon_targeting,
+                                value.airburst_weapon_apply_firepower_mult,
+                                value.airburst_weapon_source_scatter_min,
+                                value.airburst_weapon_source_scatter_max,
+                                value.airburst_weapon_use_firing_effects,
+                                value.airburst_weapon_head_to_target,
+                                value.airburst_weapon_radial_fire_segments,
+                                value.aa_only,
+                            ),
+                            (
+                                projectile.cluster_scatter_min,
+                                projectile.cluster_scatter_max,
+                                projectile.bullet_type_ext.ballistic_scatter_min,
+                                projectile.bullet_type_ext.ballistic_scatter_max,
+                                projectile.authored_gravity(),
+                            ),
+                            (
+                                projectile.shrapnel_affects_ground,
+                                projectile.shrapnel_affects_buildings,
+                                projectile.shrapnel_ignore_hit_buildings,
+                                projectile.shrapnel_use_weapon_targeting,
+                                projectile.shrapnel_obey_warhead_trigger_conditions,
+                            ),
+                        );
+                        (id, fields)
+                    })
+                }));
+            if !phobos_projectiles.is_empty() {
+                b"phobos-airburst-splits-v3".hash(&mut hasher);
+                phobos_projectiles.hash(&mut hasher);
+            }
+            if self.phobos_airburst != Default::default() {
+                b"phobos-airburst-globals-v1".hash(&mut hasher);
+                self.phobos_airburst.hash(&mut hasher);
+            }
+            if self.phobos_globals != Default::default() {
+                b"phobos-shrapnel-globals-v2".hash(&mut hasher);
+                self.phobos_globals.hash(&mut hasher);
+            }
+            let trigger_warheads = Self::by_upper_id(
+                self.warhead_entries()
+                    .filter(|(_, warhead)| {
+                        warhead.health_check()
+                            || warhead.veterancy_check()
+                            || warhead.affects_invoker_only
+                    })
+                    .map(|(id, warhead)| {
+                        (
+                            id,
+                            (
+                                warhead.affects_above_percent.to_bits(),
+                                warhead.affects_below_percent.to_bits(),
+                                warhead.affects_veterancy.bits(),
+                                warhead.affects_invoker_only,
+                                warhead.affects_invoker_only_reverse,
+                                warhead.affects_invoker_only_ignore_invoker_state,
+                            ),
+                        )
+                    }),
+            );
+            if !trigger_warheads.is_empty() {
+                b"phobos-warhead-triggers-v1".hash(&mut hasher);
+                trigger_warheads.hash(&mut hasher);
+            }
+            {
+                let can_target_houses = Self::by_upper_id(
+                    self.weapon_entries()
+                        .filter(|(_, weapon)| {
+                            weapon.can_target_houses()
+                                != crate::rules::phobos_shields::AffectedHouse::ALL
+                        })
+                        .map(|(id, weapon)| (id, weapon.can_target_houses().bits())),
+                );
+                if !can_target_houses.is_empty() {
+                    b"phobos-weapon-can-target-houses-v1".hash(&mut hasher);
+                    can_target_houses.hash(&mut hasher);
+                }
+                let driver_killed = Self::by_upper_id(
+                    self.weapon_entries()
+                        .filter(|(_, weapon)| !weapon.can_target_driver_killed())
+                        .map(|(id, weapon)| (id, weapon.can_target_driver_killed())),
+                );
+                if !driver_killed.is_empty() {
+                    b"phobos-weapon-can-target-driver-killed-v1".hash(&mut hasher);
+                    driver_killed.hash(&mut hasher);
+                }
+                let laser_position = Self::by_upper_id(
+                    self.weapon_entries()
+                        .filter(|(_, weapon)| {
+                            weapon.phobos_laser_position_update
+                                != crate::rules::weapon_type::PhobosLaserPositionUpdate::None
+                                || weapon
+                                    .phobos_laser_position_update_stop_on_firer_convert
+                                    .is_some()
+                        })
+                        .map(|(id, weapon)| {
+                            (
+                                id,
+                                (
+                                    weapon.phobos_laser_position_update,
+                                    weapon.phobos_laser_position_update_stop_on_firer_convert,
+                                ),
+                            )
+                        }),
+                );
+                if !laser_position.is_empty() {
+                    b"phobos-weapon-laser-position-v1".hash(&mut hasher);
+                    laser_position.hash(&mut hasher);
+                }
+                let weapon_targeting = Self::by_upper_id(
+                    self.weapon_entries()
+                        .filter(|(_, weapon)| {
+                            weapon.weapon_targeting()
+                                != crate::rules::phobos_airburst::PhobosWeaponTargeting::default()
+                        })
+                        .map(|(id, weapon)| (id, weapon.weapon_targeting())),
+                );
+                if !weapon_targeting.is_empty() {
+                    b"phobos-weapon-targeting-v1".hash(&mut hasher);
+                    weapon_targeting.len().hash(&mut hasher);
+                    for (id, targeting) in &weapon_targeting {
+                        id.hash(&mut hasher);
+                        targeting.hash_state(&mut hasher);
+                    }
+                }
+            }
+        }
+        Self::by_upper_id(self.super_weapons.iter().map(|(id, super_weapon)| {
+            (id, (&super_weapon.weapon_type, &super_weapon.aux_building))
+        }))
+        .hash(&mut hasher);
+        // Keep stock rules hashes unchanged. Extension payload references are
+        // resolved state too: a layered clear/rebind must invalidate a save.
+        let generic_warheads = Self::by_upper_id(
+            self.super_weapons
+                .iter()
+                .filter_map(|(id, sw)| sw.generic_warhead.as_ref().map(|settings| (id, settings))),
+        );
+        if !generic_warheads.is_empty() {
+            generic_warheads.hash(&mut hasher);
+        }
+        let hunters = Self::by_upper_id(
+            self.super_weapons
+                .iter()
+                .filter_map(|(id, sw)| sw.hunter_seeker.as_ref().map(|settings| (id, settings))),
+        );
+        if !hunters.is_empty() {
+            b"ares-hunter-seeker-v1".hash(&mut hasher);
+            hunters.hash(&mut hasher);
+            if self.ares {
+                self.ares_global_controls
+                    .hunter_seeker_buildings()
+                    .hash(&mut hasher);
+            }
+        }
+        // No extension tags means no extra hash input: preserve stock hashes.
+        let building_requirements =
+            Self::by_upper_id(self.super_weapons.iter().filter_map(|(id, sw)| {
+                sw.building_requirements
+                    .as_ref()
+                    .map(|requirements| (id, requirements))
+            }));
+        if !building_requirements.is_empty() {
+            "Ares.SuperWeaponBuildingRequirements".hash(&mut hasher);
+            building_requirements.hash(&mut hasher);
+        }
+        let superweapon_money = Self::by_upper_id(
+            self.super_weapons
+                .iter()
+                .filter(|(_, sw)| sw.money_amount != 0)
+                .map(|(id, sw)| (id, (sw.money_amount, &sw.insufficient_funds_eva))),
+        );
+        if !superweapon_money.is_empty() {
+            "Ares.SuperWeaponMoney".hash(&mut hasher);
+            superweapon_money.hash(&mut hasher);
+        }
+        if self.ares {
+            let default = crate::rules::superweapon_type::AresSuperWeaponPresentation::default();
+            let presentation = Self::by_upper_id(
+                self.super_weapons
+                    .iter()
+                    .filter(|(_, sw)| sw.presentation != default)
+                    .map(|(id, sw)| (id, &sw.presentation)),
+            );
+            if !presentation.is_empty() {
+                "Ares.SuperWeaponPresentation".hash(&mut hasher);
+                presentation.hash(&mut hasher);
+            }
+        }
+        let deliveries = Self::by_upper_id(
+            self.super_weapons
+                .iter()
+                .filter_map(|(id, sw)| sw.unit_delivery.as_ref().map(|delivery| (id, delivery))),
+        );
+        if !deliveries.is_empty() {
+            "Ares.UnitDelivery".hash(&mut hasher);
+            deliveries.hash(&mut hasher);
+        }
+        Self::by_upper_id(self.weapon_entries().map(|(id, weapon)| {
+            (
+                id,
+                (
+                    &weapon.anim,
+                    &weapon.occupant_anim,
+                    &weapon.open_topped_anim,
+                    &weapon.attached_particle_system,
+                ),
+            )
+        }))
+        .hash(&mut hasher);
+        Self::by_upper_id(
+            self.warhead_entries()
+                .map(|(id, warhead)| (id, &warhead.debris_types)),
+        )
+        .hash(&mut hasher);
+        #[cfg(feature = "phobos")]
+        {
+            let jumpjet_overrides = Self::by_upper_id(
+                self.warhead_entries()
+                    .filter(|(_, warhead)| !warhead.jumpjet_override.is_empty())
+                    .map(|(id, warhead)| (id, warhead.jumpjet_override)),
+            );
+            if !jumpjet_overrides.is_empty() {
+                b"phobos-warhead-jumpjet-override-v1".hash(&mut hasher);
+                jumpjet_overrides.len().hash(&mut hasher);
+                for (id, overrides) in &jumpjet_overrides {
+                    id.hash(&mut hasher);
+                    overrides.hash_state(&mut hasher);
+                }
+            }
+        }
+        for particle in &self.particle_types {
+            (&particle.name, &particle.warhead).hash(&mut hasher);
+        }
+        for voxel_anim in &self.voxel_anim_types {
+            (
+                &voxel_anim.name,
+                &voxel_anim.spawns,
+                &voxel_anim.bounce_anim,
+                &voxel_anim.expire_anim,
+                &voxel_anim.trailer_anim,
+                &voxel_anim.warhead,
+                &voxel_anim.attached_system,
+            )
+                .hash(&mut hasher);
+        }
+        self.anim_type_references.hash(&mut hasher);
+        self.combat_damage.ammo_crate_damage.hash(&mut hasher);
+        // Native retained defaults can differ with identical incoming INIs.
+        self.combat_damage
+            .tiberium_explosion_damage
+            .hash(&mut hasher);
+        for tiberium in self.tiberium_types.types() {
+            (
+                &tiberium.section,
+                tiberium.color_scheme(),
+                tiberium.debris(),
+                tiberium.image(),
+            )
+                .hash(&mut hasher);
+        }
+        // Ares TiberiumExt and the TechnoTypeExt tiberium/harvester keys keep
+        // retained reads. Defaults leave the stock hash unchanged.
+        if self.ares {
+            let tiberium_ext = self
+                .tiberium_types
+                .types()
+                .iter()
+                .filter(|tiberium| tiberium.ares() != &Default::default())
+                .map(|tiberium| (&tiberium.section, tiberium.ares()))
+                .collect::<Vec<_>>();
+            let techno_tiberium = self
+                .object_list
+                .iter()
+                .filter(|object| object.techno_combat().tiberium() != &Default::default())
+                .map(|object| {
+                    (
+                        (object.category, object.id.to_ascii_uppercase()),
+                        object.techno_combat().tiberium(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !tiberium_ext.is_empty() || !techno_tiberium.is_empty() {
+                b"ares-tiberium-rules-v1".hash(&mut hasher);
+                tiberium_ext.hash(&mut hasher);
+                techno_tiberium.hash(&mut hasher);
+            }
+        }
+        self.general.barrel_explode.hash(&mut hasher);
+        self.general.barrel_debris.hash(&mut hasher);
+        for kind in &self.voxel_anim_types {
+            kind.damage.hash(&mut hasher);
+        }
+        self.combat_damage.flame_damage().hash(&mut hasher);
+        (
+            self.combat_damage.flame_damage2(),
+            &self.bridge_warheads.c4_name,
+            &self.bridge_warheads.crush_name,
+            &self.bridge_warheads.ion_cannon_name,
+            &self.combat_damage.ivan_warhead,
+            &self.combat_damage.drain_animation_type,
+            &self.mind_control.controlled_anim,
+            &self.mind_control.perma_controlled_anim,
+            &self.radiation.site_warhead,
+            &self.general.mutate_warhead,
+            &self.general.mutate_explosion_warhead,
+            &self.general.empulse_warhead,
+        )
+            .hash(&mut hasher);
+        #[cfg(feature = "phobos")]
+        {
+            if !self.mind_control.mind_control_ignore_size
+                || self.mind_control.mind_control_link_visible_to_house
+                    != crate::rules::phobos_shields::AffectedHouse::ALL
+                || self.mind_control.multi_mind_control_release_victim
+            {
+                b"phobos-mind-control-globals-v1".hash(&mut hasher);
+                self.mind_control.mind_control_ignore_size.hash(&mut hasher);
+                self.mind_control
+                    .mind_control_link_visible_to_house
+                    .bits()
+                    .hash(&mut hasher);
+                self.mind_control
+                    .multi_mind_control_release_victim
+                    .hash(&mut hasher);
+            }
+            let control_sizes = Self::by_upper_id(self.object_list.iter().filter_map(|object| {
+                let value = (
+                    object.mind_control_range_limit,
+                    object.mind_control_ignore_size,
+                    object.mind_control_size,
+                    object
+                        .mind_control_link_visible_to_house
+                        .map(|house| house.bits()),
+                    object.multi_mind_control_release_victim,
+                );
+                (value != (0, None, 1, None, None)).then_some((&object.id, value))
+            }));
+            if !control_sizes.is_empty() {
+                b"phobos-mind-control-size-v1".hash(&mut hasher);
+                control_sizes.hash(&mut hasher);
+            }
+        }
+        let general = &self.general;
+        if self.phobos {
+            let wake_globals = (
+                general.walk_locomotor_makes_wake,
+                general.hover_locomotor_makes_wake,
+                general.drive_locomotor_makes_wake,
+                general.ship_locomotor_makes_wake,
+                general.wake_grapple.as_deref(),
+                general.wake_sinking.as_deref(),
+            );
+            let type_wakes = self
+                .object_list
+                .iter()
+                .filter_map(|object| {
+                    let config = object.phobos_wake_config();
+                    (config != (None, None, None, None))
+                        .then_some(((object.category, object.id.to_ascii_uppercase()), config))
+                })
+                .collect::<BTreeMap<_, _>>();
+            if wake_globals != (false, true, true, true, None, None) || !type_wakes.is_empty() {
+                b"phobos-custom-wake-v1".hash(&mut hasher);
+                wake_globals.hash(&mut hasher);
+                type_wakes.hash(&mut hasher);
+            }
+        }
+        if self.npatch() {
+            b"npatch-features-v1".hash(&mut hasher);
+        }
+        if self.npatch_fixes() {
+            b"npatch-fixes-v1".hash(&mut hasher);
+        }
+        if self.npatch() {
+            general.vehicle_parachute.hash(&mut hasher);
+        }
+        (
+            (
+                &general.ore_twinkle,
+                &general.barrel_particle,
+                &general.nuke_take_off,
+                &general.wake.name,
+                &general.warp_in.name,
+                &general.warp_out.name,
+                &general.warp_away.name,
+                &general.chrono_sparkle1.name,
+                &general.move_flash.name,
+                &general.parachute_shp,
+            ),
+            (
+                &general.dominator_warhead,
+                &general.dominator_first_anim,
+                &general.dominator_second_anim,
+                &general.chrono_placement_anim,
+                &general.chrono_blast_anim,
+                &general.chrono_blast_dest_anim,
+                &general.iron_curtain_invoke_anim,
+                &general.force_shield_invoke_anim,
+                &general.infantry_death_anims,
+            ),
+            (
+                &general.engineer_infantry,
+                &general.technician,
+                &general.allied_crew,
+                &general.soviet_crew,
+                &general.third_crew,
+            ),
+        )
+            .hash(&mut hasher);
+        general
+            .damage_fire_types
+            .iter()
+            .map(|anim| &anim.name)
+            .collect::<Vec<_>>()
+            .hash(&mut hasher);
+        general.on_fire.hash(&mut hasher);
+        (
+            &general.dead_bodies,
+            &general.base_unit_types,
+            &general.pad_aircraft_types,
+            &self.shipyard_types,
+            &self.repair_bay_types,
+            &self.harvester_unit_types,
+        )
+            .hash(&mut hasher);
+        (
+            (
+                &self.build_const_types,
+                &self.build_power_types,
+                &self.build_refinery_types,
+                &self.build_barracks_types,
+                &self.build_tech_types,
+                &self.build_weapons_types,
+            ),
+            (
+                &self.build_radar_types,
+                &self.allied_base_defense_types,
+                &self.soviet_base_defense_types,
+                &self.third_base_defense_types,
+                &self.concrete_wall_types,
+                &self.ns_gate_types,
+                &self.ew_gate_types,
+            ),
+        )
+            .hash(&mut hasher);
+        self.crate_rules.hash_stock(&mut hasher);
+        self.missile_spawn.hash(&mut hasher);
+        let damage = &self.combat_damage;
+        (
+            &damage.default_large_grey_smoke_system,
+            &damage.default_small_grey_smoke_system,
+            &damage.default_spark_system,
+            &damage.default_large_red_smoke_system,
+            &damage.default_small_red_smoke_system,
+            &damage.default_debris_smoke_system,
+            &damage.default_fire_stream_system,
+            &damage.default_test_particle_system,
+            &damage.default_repair_particle_system,
+        )
+            .hash(&mut hasher);
+        self.general.missile_rot_var.to_bits().hash(&mut hasher);
+        self.general.safety_altitude.hash(&mut hasher);
+        self.general.line_trail_color_override.hash(&mut hasher);
+        self.general.chrono_beam_color.hash(&mut hasher);
+        self.general.lightning_warhead.hash(&mut hasher);
+        self.general.weather_con_bolt_explosion.hash(&mut hasher);
+        self.general.weapon_nullify_anim.hash(&mut hasher);
+        // Only while on, so a game without the queue hashes as before it.
+        if self.general.building_production_queue {
+            b"building-production-queue".hash(&mut hasher);
+        }
+        // Only while on, so a game that plays the original's bugs hashes as
+        // before the switch.
+        if self.general.fix_original_bugs {
+            b"fix-original-bugs-v1".hash(&mut hasher);
+        }
+        // Only while on, so a game without the per-factory queues hashes as
+        // before them.
+        if self.general.per_factory_queues {
+            b"per-factory-queues".hash(&mut hasher);
+        }
+        // VERA improvement: on by default; hash only when switched off so stock
+        // rules keep their existing config hash while explicit `=no` differs.
+        if !self.general.collapse_isolated_fences {
+            b"no-collapse-isolated-fences".hash(&mut hasher);
+        }
+        if !self.general.collapse_detached_bridges {
+            b"no-collapse-detached-bridges".hash(&mut hasher);
+        }
+        if !self.general.pause_uncaptured_tech_anims {
+            b"no-pause-uncaptured-tech-anims".hash(&mut hasher);
+        }
+        if !self.general.stop_sold_gattling_sound {
+            b"no-stop-sold-gattling-sound".hash(&mut hasher);
+        }
+        // Absent, Fix Original Gameplay Bugs decides it (hashed above); an
+        // explicit key decides it whatever the switch says. Only `=no` adds a
+        // tag, as when the key defaulted to yes: an explicit `=yes` plays as
+        // it always did, so saves and replays written with it keep their
+        // digest, and its key text already sets it apart from an absent key
+        // through `source_ini_hash`.
+        if self.general.alternate_single_burst_unit_sides == Some(false) {
+            b"no-alternate-single-burst-unit-sides".hash(&mut hasher);
+        }
+        if !self.general.unselectable_spawned_aircraft {
+            b"no-unselectable-spawned-aircraft".hash(&mut hasher);
+        }
+        if !self.general.reset_scenario_screen_shake {
+            b"no-reset-scenario-screen-shake".hash(&mut hasher);
+        }
+        if !self.general.clear_held_scroll_keys_on_pause {
+            b"no-clear-held-scroll-keys-on-pause".hash(&mut hasher);
+        }
+        if self.phobos {
+            b"phobos-ai-dehardcode-v1".hash(&mut hasher);
+            self.general.ai_fire_sale.hash(&mut hasher);
+            self.general.ai_fire_sale_delay.hash(&mut hasher);
+            self.general.ai_all_to_hunt.hash(&mut hasher);
+            self.general.gather_when_mcv_deploy.hash(&mut hasher);
+            self.general.unit_power_drain.hash(&mut hasher);
+            // Paradropped Infantry and Units take a mission after landing. The
+            // globals and only the types that author an override decide it;
+            // default values add no tag, so a game with none keeps its
+            // identity. With Phobos off the feature's readers and this block
+            // are inert.
+            let paradrop_missions =
+                Self::by_upper_id(self.object_list.iter().filter_map(|object| {
+                    let value = (object.paradrop_mission(), object.ai_paradrop_mission());
+                    (value.0.is_some() || value.1.is_some()).then_some((&object.id, value))
+                }));
+            if self.general.paradrop_mission != crate::rules::mission_data::MissionType::Guard
+                || self.general.ai_paradrop_mission != crate::rules::mission_data::MissionType::Hunt
+                || !paradrop_missions.is_empty()
+            {
+                b"phobos-paradrop-mission-v1".hash(&mut hasher);
+                self.general.paradrop_mission.hash(&mut hasher);
+                self.general.ai_paradrop_mission.hash(&mut hasher);
+                paradrop_missions.hash(&mut hasher);
+            }
+            let guard_ranges = Self::by_upper_id(self.object_list.iter().filter_map(|object| {
+                let value = (object.area_guard_range, object.max_guard_range);
+                (value
+                    != (
+                        None,
+                        crate::rules::object_type::DEFAULT_MAX_GUARD_RANGE_LEPTONS,
+                    ))
+                    .then_some((&object.id, value))
+            }));
+            if !guard_ranges.is_empty() {
+                b"phobos-guard-range-v1".hash(&mut hasher);
+                guard_ranges.hash(&mut hasher);
+            }
+            let subterranean = Self::by_upper_id(self.object_list.iter().filter_map(|object| {
+                let value = (object.subterranean_height, object.subterranean_speed);
+                (value != (None, None)).then_some((&object.id, value))
+            }));
+            if self.general.subterranean_height != -0x100
+                || self.general.subterranean_speed != 19
+                || !subterranean.is_empty()
+            {
+                b"phobos-subterranean-travel-v1".hash(&mut hasher);
+                self.general.subterranean_height.hash(&mut hasher);
+                self.general.subterranean_speed.hash(&mut hasher);
+                subterranean.hash(&mut hasher);
+            }
+            self.general.art_image_swap.hash(&mut hasher);
+            let damaged_speeds = Self::by_upper_id(
+                self.object_list
+                    .iter()
+                    .filter_map(|object| object.damaged_speed().map(|value| (&object.id, value))),
+            );
+            if self.general.damaged_speed
+                != crate::rules::phobos_damaged_speed::DEFAULT_DAMAGED_SPEED
+                || !damaged_speeds.is_empty()
+            {
+                b"phobos-damaged-speed-v1".hash(&mut hasher);
+                self.general.damaged_speed.hash(&mut hasher);
+                damaged_speeds.hash(&mut hasher);
+            }
+            b"phobos-alternate-flh-v1".hash(&mut hasher);
+            self.general.alternate_flh_on_turret.hash(&mut hasher);
+            self.general.alternate_flh_apply_vehicle.hash(&mut hasher);
+            Self::by_upper_id(self.object_list.iter().map(|object| {
+                (
+                    &object.id,
+                    (
+                        object.alternate_flh_on_turret(),
+                        object.alternate_flh_apply_vehicle(),
+                    ),
+                )
+            }))
+            .hash(&mut hasher);
+            let alternate5 = Self::by_upper_id(self.object_list.iter().filter_map(|object| {
+                object
+                    .alternate_fire_flh_five()
+                    .map(|port| (&object.id, port))
+            }));
+            if !alternate5.is_empty() {
+                b"phobos-alternate-flh5-v1".hash(&mut hasher);
+                alternate5.hash(&mut hasher);
+            }
+            // Phobos' `AlternateFLHs` of an open-topped type, whose riders
+            // fire from them, where they answer apart from the stock five and
+            // `AlternateFLH5`: a later rules pass appended its ports again, a
+            // key after `AlternateFLH5` added one, or Phobos' parser read one
+            // of the first five apart from the stock reader. A game without
+            // any of these keeps its identity.
+            let alternate_flhs = Self::by_upper_id(
+                self.object_list
+                    .iter()
+                    .filter(|object| object.open_topped)
+                    .filter_map(|object| {
+                        object
+                            .distinct_phobos_alternate_fire_flhs()
+                            .map(|ports| (&object.id, ports))
+                    }),
+            );
+            if !alternate_flhs.is_empty() {
+                b"phobos-alternate-flhs-v1".hash(&mut hasher);
+                alternate_flhs.hash(&mut hasher);
+            }
+            let multi_turret = Self::by_upper_id(self.object_list.iter().filter_map(|object| {
+                (object.extra_turret_count() > 0).then(|| {
+                    (
+                        &object.id,
+                        (
+                            object.extra_turret_count(),
+                            object.burst_per_turret(),
+                            object.extra_turret_offsets(),
+                        ),
+                    )
+                })
+            }));
+            if !multi_turret.is_empty() {
+                b"phobos-unit-multi-turret-v1".hash(&mut hasher);
+                multi_turret.hash(&mut hasher);
+            }
+            b"phobos-power-surplus-v1".hash(&mut hasher);
+            self.general.enable_power_surplus.hash(&mut hasher);
+            self.general.power_surplus.hash(&mut hasher);
+            self.general
+                .power_surplus_scale_to_drain_amount
+                .hash(&mut hasher);
+            let allow_damage_on_self =
+                Self::by_upper_id(self.warhead_entries().filter_map(|(name, warhead)| {
+                    warhead.allow_damage_on_self().map(|allow| (name, allow))
+                }));
+            if !allow_damage_on_self.is_empty() {
+                b"phobos-warhead-allow-damage-on-self-v1".hash(&mut hasher);
+                allow_damage_on_self.hash(&mut hasher);
+            }
+            if self.general.allow_damage_on_self {
+                b"phobos-allow-damage-on-self-global-v1".hash(&mut hasher);
+                true.hash(&mut hasher);
+            }
+            b"phobos-crate-rules-v2".hash(&mut hasher);
+            (
+                !self.crate_rules.free_mcv_present || self.crate_rules.free_mcv,
+                self.crate_rules.crate_only_on_land,
+                self.crate_rules.unit_crate_vehicle_cap,
+                self.crate_rules.heal_base_no_scatter.unwrap_or(true),
+                self.crate_rules.free_mcv_credits_threshold,
+            )
+                .hash(&mut hasher);
+            let crate_goodie_rerolls =
+                Self::by_upper_id(self.object_list.iter().filter_map(|object| {
+                    let bits = object.crate_goodie_reroll_chance.bits();
+                    (f64::from_bits(bits) > 0.0).then_some((&object.id, bits))
+                }));
+            if !crate_goodie_rerolls.is_empty() {
+                b"phobos-crate-goodie-reroll-v1".hash(&mut hasher);
+                crate_goodie_rerolls.hash(&mut hasher);
+            }
+        }
+        self.combat_damage.splash_list.hash(&mut hasher);
+        self.combat_damage.death_weapon.hash(&mut hasher);
+        // The live family order is independent of HashMap iteration and may
+        // survive earlier passes absent from the current source stack.
+        self.weapon_array.hash(&mut hasher);
+        Self::by_upper_id(self.warhead_entries().map(|(name, wh)| {
+            (
+                name,
+                (
+                    wh.conventional,
+                    wh.em_effect,
+                    wh.sparky,
+                    &wh.anim_list,
+                    wh.verses_f64.map(f64::to_bits),
+                ),
+            )
+        }))
+        .hash(&mut hasher);
+        if self.phobos {
+            let warhead_anims =
+                Self::by_upper_id(self.warhead_entries().filter_map(|(name, warhead)| {
+                    (warhead.phobos_anim
+                        != crate::rules::phobos_warhead_anim::PhobosWarheadAnimRules::default())
+                    .then_some((name, &warhead.phobos_anim))
+                }));
+            if !warhead_anims.is_empty() {
+                b"phobos-warhead-anim-v1".hash(&mut hasher);
+                warhead_anims.hash(&mut hasher);
+            }
+            if self.phobos_warhead_anim != Default::default() {
+                b"phobos-warhead-anim-globals-v1".hash(&mut hasher);
+                self.phobos_warhead_anim.hash(&mut hasher);
+            }
+        }
+        #[cfg(feature = "phobos")]
+        {
+            let control_anims =
+                Self::by_upper_id(self.warhead_entries().filter_map(|(name, wh)| {
+                    wh.mind_control_anim
+                        .as_ref()
+                        .map(|anim| (name, anim.to_ascii_uppercase()))
+                }));
+            if !control_anims.is_empty() {
+                b"phobos-warhead-mind-control-anim-v1".hash(&mut hasher);
+                control_anims.hash(&mut hasher);
+            }
+        }
+        Self::by_upper_id(self.weapon_entries().map(|(id, weapon)| {
+            (
+                id,
+                (
+                    (
+                        weapon.speed,
+                        &weapon.projectile,
+                        weapon.damage,
+                        &weapon.warhead,
+                        weapon.range_leptons,
+                    ),
+                    (
+                        weapon.is_laser,
+                        weapon.is_house_color,
+                        weapon.is_big_laser,
+                        weapon.laser_duration,
+                        weapon.laser_inner_color,
+                        weapon.laser_outer_color,
+                        weapon.laser_outer_spread,
+                    ),
+                ),
+            )
+        }))
+        .hash(&mut hasher);
+        // Selection order and duplicate references affect the scenario RNG's
+        // consumers, including the truncated retail pool's unread AnimType D.
+        self.general.metallic_debris.hash(&mut hasher);
+        self.general.weather_con_clouds.hash(&mut hasher);
+        self.general.weather_con_bolts.hash(&mut hasher);
+        self.bridge_rules.explosions.hash(&mut hasher);
+        self.animation_sequences.hash(&mut hasher);
+        self.unit_shp_read_states.hash(&mut hasher);
+        self.effect_assets.hash(&mut hasher);
+        self.voxel_assets.hash(&mut hasher);
+        self.voxel_model_plan.hash(&mut hasher);
+        self.buildup_assets.hash(&mut hasher);
+        self.rubble_assets.hash(&mut hasher);
+        self.terrain_assets.hash(&mut hasher);
+        self.alpha_images.hash_declared_pictures(&mut hasher);
+        b"art-smudge-config-v2".hash(&mut hasher);
+        self.art_registry.fold_smudge_anim_dims(&mut hasher);
+        // These effective Bullet values feed FireAt and drawing after load. Hash
+        // consumed values in canonical type order, not ART insertion order,
+        // authored-key presence, or unrelated presentation metadata.
+        b"art-projectile-config-v4".hash(&mut hasher);
+        Self::by_upper_id(self.projectile_entries().map(|(id, p)| {
+            (
+                id,
+                (
+                    (
+                        &p.image,
+                        &p.image_loads,
+                        p.voxel_image_load(),
+                        p.voxel,
+                        p.theater,
+                        p.new_theater,
+                        p.inviso,
+                    ),
+                    (p.rotates, p.flat, p.anim_palette, p.color_scheme()),
+                    (
+                        p.use_line_trail,
+                        p.line_trail_color,
+                        p.line_trail_color_decrement,
+                    ),
+                    (
+                        p.anim_low,
+                        p.anim_high,
+                        p.anim_rate,
+                        p.spawn_delay,
+                        &p.trailer,
+                    ),
+                ),
+            )
+        }))
+        .hash(&mut hasher);
+        // The fixed SOUNDMD registry changes which names resolve even when
+        // Rules text is identical. Empty versus nonempty vectors gates Main
+        // draws; list order/duplicates select the sound. Hash effective lists
+        // in canonical type order, independently of registry insertion order.
+        b"resolved-type-sound-lists-v4".hash(&mut hasher);
+        if self.ares {
+            let promotion_sounds = self
+                .object_list
+                .iter()
+                .filter_map(|object| {
+                    let sounds = (
+                        object.promotion_sound_override(false),
+                        object.promotion_sound_override(true),
+                    );
+                    (sounds.0.is_some() || sounds.1.is_some())
+                        .then(|| ((object.category, object.id.to_ascii_uppercase()), sounds))
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !promotion_sounds.is_empty() {
+                b"ares-type-promotion-sounds-v1".hash(&mut hasher);
+                promotion_sounds.hash(&mut hasher);
+            }
+        }
+        self.general.voice_ifv_repair().hash(&mut hasher);
+        self.general.upgrade_veteran_sound.hash(&mut hasher);
+        self.general.upgrade_elite_sound.hash(&mut hasher);
+        self.object_list
+            .iter()
+            .map(|object| {
+                (
+                    (object.category, object.id.to_ascii_uppercase()),
+                    (
+                        &object.voice_select,
+                        &object.voice_select_enslaved,
+                        object.voice_move(),
+                        object.voice_enter(),
+                        object.voice_capture(),
+                        object.voice_harvest(),
+                        &object.move_sound,
+                        &object.voice_special_attack,
+                        &object.voice_feedback,
+                        object.voice_attack(),
+                        std::array::from_fn::<_, 4, _>(|slot| {
+                            object.voice_attack_override((slot / 2) as i32, slot % 2 != 0)
+                        }),
+                    ),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        self.object_list
+            .iter()
+            .filter(|object| object.category == ObjectCategory::Building)
+            .map(|object| {
+                (
+                    object.id.to_ascii_uppercase(),
+                    self.building_launch_height(object),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        // Elite Airstrike fallbacks depend on reached pass boundaries, not
+        // merely merged text; managers copy these values into gameplay state.
+        b"airstrike-settings-v1".hash(&mut hasher);
+        self.general.airstrike_abort_sound.hash(&mut hasher);
+        self.general.airstrike_attack_voice.hash(&mut hasher);
+        self.general.laser_target_color.hash(&mut hasher);
+        self.object_list
+            .iter()
+            .map(|object| {
+                (
+                    (object.category, object.id.to_ascii_uppercase()),
+                    &object.airstrike,
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        // Radial launch settings likewise survive earlier reached passes even
+        // when the current source stack omits their key.
+        b"radial-fire-segments-v1".hash(&mut hasher);
+        self.object_list
+            .iter()
+            .map(|object| {
+                (
+                    (object.category, object.id.to_ascii_uppercase()),
+                    object.radial_fire_segments,
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        // Reached-pass barrel resets are not derivable from final merged text.
+        b"voxel-recoil-config-v1".hash(&mut hasher);
+        for object in &self.object_list {
+            object.recoil.hash(&mut hasher);
+        }
+        // The same current source stack can retain different FV mappings from
+        // earlier Process calls. Gunner initialization and passenger entry use
+        // these fields, so restore must compare the effective owner state.
+        b"gunner-turret-config-v1".hash(&mut hasher);
+        self.object_list
+            .iter()
+            .map(|object| {
+                (
+                    (object.category, object.id.to_ascii_uppercase()),
+                    (
+                        object.gunner,
+                        object.ifv_mode,
+                        object.turret_count,
+                        &object.gunner_turrets,
+                    ),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        // GetFLH consumes the retained type records and the existing pivot.
+        b"art-weapon-flh-v2".hash(&mut hasher);
+        self.object_list
+            .iter()
+            .map(|object| {
+                let art = self
+                    .art_registry
+                    .get(&object.image)
+                    .or_else(|| self.art_registry.get(&object.id));
+                let slots = (0..object.weapon_record_count())
+                    .map(|index| {
+                        let elite = object
+                            .elite_weapon_list
+                            .get(index)
+                            .is_some_and(Option::is_some);
+                        (
+                            object.weapon_flh(index as i32, false),
+                            object.weapon_flh(index as i32, elite),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let ports = object.open_topped.then(|| {
+                    (0..5)
+                        .map(|port| object.alternate_fire_flh(port, self.phobos))
+                        .collect::<Vec<_>>()
+                });
+                let turret_offset =
+                    art.map_or([0; 3], |art| art.effective_turret_offset(self.phobos()));
+                let consumed = (turret_offset, slots, ports);
+                (object.id.to_ascii_uppercase(), consumed)
+            })
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hasher);
+        self.hash_building_body_config(&mut hasher);
+        self.hash_building_slot_config(&mut hasher);
+        hasher.finish()
+    }
+
+    /// VERA: what the simulation takes from the contents of picture and
+    /// model files, in one number that a network match's start certifies
+    /// (`net::live_commands::StartupAgreement::new`). No room
+    /// compares those files, so two games whose rules agree could still time
+    /// a building's unfolding, an animation's end or a shot's origin
+    /// differently and leave step in mid-match; with this they do not start.
+    ///
+    /// It folds only what a simulation reader takes from a file: the Buildup
+    /// SHP's frame count behind the construction and sale controls, a
+    /// resource spawner's frame count, which LeaveRubble images are long
+    /// enough, which main voxel models loaded with their first limb's half
+    /// sizes, the frame count, bounds and middle frame of each animation that
+    /// affects play or that a simulation owner waits on, the first weather
+    /// bolt's image height, whether a scorching or cratering animation's
+    /// frame is large, which overlay types without a CellAnim have an image,
+    /// and in an Ares game which particle AlphaImage SHPs loaded. Each is
+    /// the fact itself, whichever file gave it (an SHP, a VXL, a picture or
+    /// a model), so equal facts fold equally whether or not the retail file
+    /// is there. A file that changes only how something looks (other pixels,
+    /// another palette, a model's other parts, the file that supplied an
+    /// image, the frames of an effect animation that changes nothing but its
+    /// picture) leaves the number as it is, so players with such files play
+    /// together. Values the INI text decides ride along where they share a
+    /// fold; the rules digest compares them already.
+    ///
+    /// RESIDUAL: of the picture-only animations a simulation owner waits on,
+    /// only a unit's `DeployingAnim=`, the Psychic Dominator's two and the
+    /// Lightning Storm's clouds are folded. Another one (a building's
+    /// delayed-fire animation, an Ares superweapon's own lists, with its
+    /// `Bolts=` image height) with other frames in two games still takes
+    /// their battles apart; a mod's files are compared with the mod.
+    pub fn file_inputs_hash(&self) -> u64 {
+        let mut hasher = crate::util::state_hasher::StateHasher::new();
+        b"rules-file-inputs-v1".hash(&mut hasher);
+        // Construction and sale timing (`world_spawn::construction`,
+        // `production_sell`), TIBTRE timing (`terrain_spawn`) and the rubble
+        // a destroyed building leaves (`building_after_destruction`).
+        self.buildup_assets.hash(&mut hasher);
+        self.terrain_assets.hash(&mut hasher);
+        self.rubble_assets.fold_admissions(&mut hasher);
+        // Which overlays authored placement admits (`authored_overlay`),
+        // from an SHP or a picture alike.
+        self.effect_assets.fold_overlay_admission(&mut hasher);
+        // IsVoxel and the tilt matrix behind a shot's origin
+        // (`combat::area_rocker`, `combat::fire_coord`).
+        self.voxel_assets.fold_loaded(&mut hasher);
+        // The length and middle frame of each anim that affects play
+        // (`anim_class`), and of the ones that pace a deployment
+        // (`unit_simple_deploy`), the Psychic Dominator and the Lightning
+        // Storm (`Simulation::anim_stage_and_frames`).
+        self.art_registry
+            .fold_anim_frame_bounds(self.paced_anims(), &mut hasher);
+        // `LightningStorm::CreateCloudBolt` (`0x0053A16B`) lifts its clouds
+        // by half the first bolt image's height.
+        self.general
+            .weather_con_bolts
+            .first()
+            .map(|bolt| {
+                self.art_registry
+                    .anim_runtime_config(bolt)
+                    .and_then(|config| config.raw_shp_height)
+            })
+            .hash(&mut hasher);
+        // The smudge a scorching or cratering anim leaves (`anim_class::ai`).
+        self.art_registry.fold_smudge_frame_classes(&mut hasher);
+        // Ares picks its own particle simulation for a system whose held
+        // type has no loaded AlphaImage (`particles::ares_system`). Without
+        // Ares an alpha image only lights and draws.
+        if self.ares {
+            b"ares-particle-alpha-images-v1".hash(&mut hasher);
+            self.particle_types_iter()
+                .filter(|particle| self.alpha_images.loaded(&particle.alpha_image))
+                .map(|particle| particle.alpha_image.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// The picture-only AnimTypes a simulation owner waits on, which
+    /// [`Self::file_inputs_hash`] folds with the ones that affect play: each
+    /// unit's `DeployingAnim=`, the Psychic Dominator's two and the Lightning
+    /// Storm's clouds.
+    fn paced_anims(&self) -> impl Iterator<Item = &str> {
+        self.object_list
+            .iter()
+            .filter_map(|object| object.deploying_anim.as_deref())
+            .chain([
+                self.general.dominator_first_anim.as_str(),
+                self.general.dominator_second_anim.as_str(),
+            ])
+            .chain(self.general.weather_con_clouds.iter().map(String::as_str))
+    }
+
+    /// VERA: the game-folder files (a loose file's name, else an archive's,
+    /// `retail_sources::game_folder_file`) that change what
+    /// [`Self::file_inputs_hash`] folds, in name order: each supplies a
+    /// picture or model whose folded value is not the one the copy a retail
+    /// install reads gives, or one a retail install lacks. Empty for a game
+    /// whose folder changes none, a graphics pack that only redraws
+    /// included. Each binder notes them as it reads
+    /// (`retail_sources::FolderFiles`), and a refused start names them
+    /// (`agreement::start_changes_text`).
+    pub fn file_input_folder_files(&self) -> Vec<String> {
+        let weather_bolt = self.general.weather_con_bolts.first().map(String::as_str);
+        let mut files: std::collections::BTreeSet<&str> = self
+            .art_registry
+            .anim_folder_files(self.paced_anims(), weather_bolt);
+        files.extend(self.buildup_assets.folder_files());
+        files.extend(self.terrain_assets.folder_files());
+        files.extend(self.rubble_assets.folder_files());
+        files.extend(self.effect_assets.overlay_picture_files());
+        files.extend(self.voxel_assets.folder_files());
+        if self.ares {
+            files.extend(
+                self.particle_types_iter()
+                    .filter_map(|particle| self.alpha_images.folder_file(&particle.alpha_image)),
+            );
+        }
+        files.into_iter().map(str::to_owned).collect()
+    }
+
+    /// Slot constructors consume selected names, offsets and the common runtime
+    /// metadata. Canonical ordering makes ART section insertion order irrelevant.
+    fn hash_building_slot_config(&self, hasher: &mut impl Hasher) {
+        b"building-slot-config-v1".hash(hasher);
+        self.anim_type_names.hash(hasher);
+        self.anim_type_art_read_states.hash(hasher);
+        self.anim_type_images.hash(hasher);
+        self.art_registry.scheduler_anim_types().hash(hasher);
+        let mut types = self.anim_type_names.clone();
+        types.extend(self.art_registry.scheduler_anim_types().iter().cloned());
+        let mut phobos_anim_owners = Vec::new();
+        for name in types {
+            name.hash(hasher);
+            let config = self.art_registry.anim_runtime_config(&name);
+            config.hash(hasher);
+            if self.phobos()
+                && let Some(config) = config
+                && (config.phobos_make_infantry_owner
+                    != crate::rules::ares_warhead::HouseSelector::Victim
+                    || config.phobos_create_unit.is_some())
+            {
+                phobos_anim_owners.push((
+                    name,
+                    config.phobos_make_infantry_owner,
+                    config.phobos_create_unit,
+                ));
+            }
+        }
+        if !phobos_anim_owners.is_empty() {
+            b"phobos-anim-owner-v1".hash(hasher);
+            phobos_anim_owners.hash(hasher);
+        }
+        let buildings = self
+            .object_list
+            .iter()
+            .filter(|object| object.category == ObjectCategory::Building)
+            .map(|object| (object.id.to_ascii_uppercase(), object))
+            .collect::<BTreeMap<_, _>>();
+        // Phobos `Refinery.UseNormalActiveAnim=` changes the opening slots and
+        // the storage update, and ART is not part of `source_ini_hash`. Present,
+        // it adds a tag; absent, nothing is added, so older saves keep theirs.
+        let plays_refinery_normal = buildings.values().any(|object| {
+            self.art_registry
+                .resolve_metadata_entry(&object.id, &object.image)
+                .is_some_and(|entry| entry.refinery_use_normal_active_anim)
+        });
+        for (name, object) in buildings {
+            name.hash(hasher);
+            object.powered.hash(hasher);
+            object.powered_special.hash(hasher);
+            let entry = self
+                .art_registry
+                .resolve_metadata_entry(&object.id, &object.image);
+            entry
+                .map(|e| e.building_anim_power)
+                .unwrap_or([Default::default(); 21])
+                .hash(hasher);
+            entry.is_some_and(|e| e.is_anim_delayed_fire).hash(hasher);
+            entry.is_some_and(|e| e.silo_damage).hash(hasher);
+            let mut slots = self
+                .art_registry
+                .resolve_metadata_entry(&object.id, &object.image)
+                .map(|entry| {
+                    entry
+                        .building_anims
+                        .iter()
+                        //0..2 are immutable asset declarations here. The
+                        // consumed PowerUp records live on BuildingUpgradeRules
+                        // and are hashed once with that retained Type state.
+                        .filter(|config| config.native_slot >= 3)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            slots.sort_by_key(|config| config.native_slot);
+            slots.hash(hasher);
+        }
+        if self.phobos() && plays_refinery_normal {
+            b"phobos-refinery-normal-active-anim-v1".hash(hasher);
+        }
+    }
+
+    /// Effective body inputs used by the receiver's native43EF90 frame guard.
+    /// Parser provenance: tools/spatial_oracle/building_body_rules.json.
+    fn hash_building_body_config(&self, hasher: &mut impl Hasher) {
+        b"building-body-config-v1".hash(hasher);
+        self.object_list
+            .iter()
+            .filter(|object| object.category == ObjectCategory::Building)
+            .map(|object| {
+                let art = self
+                    .art_registry
+                    .resolve_metadata_entry(&object.id, &object.image);
+                (
+                    object.id.to_ascii_uppercase(),
+                    (
+                        object.firestorm_wall,
+                        art.map_or(9, |entry| entry.building_gate_stages),
+                        art.map_or([[0, 1, 0]; 4], |entry| entry.building_body_ranges),
+                    ),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+            .hash(hasher);
+    }
+}

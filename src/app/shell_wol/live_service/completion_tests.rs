@@ -1,0 +1,474 @@
+use serde_json::json;
+
+use super::match_start::followed_user;
+use super::requests::{check_map_capacity, create_payload};
+use super::*;
+
+/// A watcher stands in the first player's seat, and where only AI play and
+/// everyone watches, in the first observer's.
+#[test]
+fn a_watcher_follows_the_first_player_or_where_only_ai_play_an_observer() {
+    let fixture: Value = serde_json::from_str(crate::test_fixture::text(
+        "tools/map_observation.command-bar.example.json",
+    ))
+    .unwrap();
+    let launch: crate::skirmish_launch::SkirmishLaunchSession =
+        serde_json::from_value(fixture["launch"].clone()).unwrap();
+    let human = |name: &str, observer| {
+        let mut human = launch.humans[0].clone();
+        human.name = name.into();
+        human.set_observer(observer);
+        human
+    };
+    let users = ["Host", "Guest"].map(|name| wire::WatchedUser {
+        name: name.into(),
+        flags: 0,
+        source_index: 0,
+    });
+    let followed = |host_plays: bool, guest_plays: bool| {
+        followed_user(
+            &users,
+            &[human("Host", !host_plays), human("Guest", !guest_plays)],
+        )
+    };
+    assert_eq!(followed(false, true), Some("Guest"));
+    assert_eq!(followed(false, false), Some("Host"));
+}
+
+pub(super) fn control_service(
+    match_id: Option<&str>,
+) -> (LiveService, Receiver<http::Request>, Sender<http::Response>) {
+    let (requests, input) = mpsc::channel();
+    let (output, responses) = mpsc::channel();
+    let mut service = LiveService::with_worker(
+        "https://lobby.test".into(),
+        "test-build".into(),
+        Arc::new(AtomicBool::new(false)),
+        requests,
+        responses,
+    );
+    service.next_request = 5;
+    service.match_id = match_id.map(str::to_owned);
+    (service, input, output)
+}
+
+#[test]
+fn a_stale_or_repeated_watch_grant_preserves_the_current_watch() {
+    let (mut service, input, _output) = control_service(None);
+    let current = "11111111-1111-1111-1111-111111111111";
+    let old = "22222222-2222-2222-2222-222222222222";
+    service.watching = Some(Watching {
+        match_id: current.into(),
+        start: None,
+    });
+    service
+        .receive_watch_start(old, false, || panic!("stale grant"))
+        .unwrap();
+    assert!(
+        matches!(input.try_recv(), Ok(http::Request::Command { operation: "unwatch", payload, .. })
+        if payload == json!({"match_id": old}))
+    );
+    service
+        .receive_watch_start(current, false, || panic!("duplicate"))
+        .unwrap();
+    assert!(input.try_recv().is_err());
+    assert_eq!(service.watching.as_ref().unwrap().match_id, current);
+}
+
+/// A lobby from before the Ranked game choice refuses the field, so a
+/// ticked box sends none.
+#[test]
+fn only_an_unranked_room_sends_ranked() {
+    let channel = crate::ui::wol_lobby::WolChannel::default();
+    assert_eq!(
+        create_payload(channel.clone(), "k".into(), true).get("ranked"),
+        None
+    );
+    assert_eq!(
+        create_payload(channel, "k".into(), false)["ranked"],
+        json!(false)
+    );
+}
+
+fn start_waiting_until(deadline: Instant, relay_acknowledged: bool) -> PendingStart {
+    PendingStart {
+        match_id: "m".into(),
+        host_name: "Host".into(),
+        transport: None,
+        deadline,
+        relay_acknowledged,
+        relay_reported: false,
+        probes_started: false,
+        latencies_reported: false,
+        resume_pings: None,
+        report: None,
+    }
+}
+
+/// A start that runs out says whose game it waited on: one whose own
+/// relay answered used to read that it could not connect.
+#[test]
+fn an_expired_start_says_whose_game_could_not_reach_the_relay() {
+    let (mut service, input, _output) = control_service(None);
+    let now = Instant::now();
+    let expired = now + RELAY_TIMEOUT;
+    service.pending = Some(start_waiting_until(expired, false));
+    assert_eq!(service.expired_admission(now), None);
+    assert_eq!(
+        service.expired_admission(expired),
+        Some("VERA:StartRelayNotReached")
+    );
+    service.pending = Some(start_waiting_until(expired, true));
+    service.send_report("relay_ready", json!({"match_id":"m"}), now);
+    assert_eq!(
+        service.expired_admission(expired),
+        Some("VERA:StartLobbyBusy"),
+        "the lobby never took its relay_ready"
+    );
+    let Ok(http::Request::Command { id, .. }) = input.try_recv() else {
+        panic!("relay_ready");
+    };
+    service.report_completed(id);
+    assert_eq!(
+        service.expired_admission(expired),
+        Some("VERA:StartRelayNotReachedByOther")
+    );
+    service.pending.as_mut().unwrap().probes_started = true;
+    assert_eq!(
+        service.expired_admission(expired),
+        Some("VERA:StartLatencyCheckFailed")
+    );
+}
+
+/// The lobby's reasons for refusing a start show as their own lines; one
+/// this game does not know keeps the general line. The fixture lists the
+/// reasons the lobby sends.
+#[test]
+fn a_refused_start_shows_the_lobbys_reason() {
+    let (mut service, _input, _output) = control_service(None);
+    let relay = "A player could not connect to the gameplay relay.";
+    assert_eq!(
+        service.start_rejected_line("A player left before the game started."),
+        "VERA:StartPlayerLeft"
+    );
+    assert_eq!(
+        service.start_rejected_line(relay),
+        "VERA:StartRefusedConnection",
+        "no start pending here"
+    );
+    service.pending = Some(start_waiting_until(Instant::now(), true));
+    let messages =
+        &crate::test_fixture::json("tests/fixtures/lobby/start_rejected.json")["messages"];
+    for message in messages.as_array().unwrap() {
+        let message = message.as_str().unwrap();
+        assert_ne!(
+            service.start_rejected_line(message),
+            "VERA:StartRefusedConnection",
+            "{message}"
+        );
+    }
+    assert_eq!(
+        service.start_rejected_line("A player cancelled the game start."),
+        "VERA:StartPlayerCancelled"
+    );
+    assert_eq!(
+        service.start_rejected_line("A player could not complete the peer latency check."),
+        "VERA:StartLatencyCheckFailed"
+    );
+    assert_eq!(
+        service.start_rejected_line(relay),
+        "VERA:StartRelayNotReached",
+        "the lobby never took its relay_ready"
+    );
+    service.pending.as_mut().unwrap().relay_reported = true;
+    assert_eq!(
+        service.start_rejected_line(relay),
+        "VERA:StartRelayNotReachedByOther"
+    );
+    assert_eq!(
+        service.start_rejected_line("A newer reason."),
+        "VERA:StartRefusedConnection"
+    );
+    // The names a timed-out start's `start_rejected` carries, as
+    // `service.js` sends them; a released lobby sends none.
+    let names = serde_json::json!({"message": relay, "phrases": [{"key": "StartNotConnected",
+        "values": {"names": {"and": ["Alex", "Sam"]}, "count": 2}}]});
+    assert_eq!(
+        lobby_names(&names).as_deref(),
+        Some("Alex and Sam did not connect to the game server in time, so the game did not start.")
+    );
+    assert_eq!(lobby_names(&serde_json::json!({"message": relay})), None);
+    for key in [
+        "VERA:StartRelayNotReached",
+        "VERA:StartRelayNotReachedByOther",
+        "VERA:StartLatencyCheckFailed",
+        "VERA:StartPlayerLeft",
+        "VERA:StartPlayerCancelled",
+    ] {
+        assert!(crate::i18n::find(key).is_some(), "{key}");
+    }
+}
+
+#[test]
+fn temporary_room_publication_failures_retry_the_same_seats_until_acknowledged() {
+    let (mut service, input, _) = control_service(None);
+    let options: wire::Options = serde_json::from_value(
+        crate::test_fixture::json("tests/fixtures/lobby/options.json")["rooms"]["cooperative"]
+            .clone(),
+    )
+    .unwrap();
+    let receive = || {
+        let http::Request::Command {
+            id,
+            operation: "options",
+            payload,
+        } = input.try_recv().unwrap()
+        else {
+            panic!("expected room options")
+        };
+        (id, payload)
+    };
+    let now = Instant::now();
+    service.publish_room_options(options.clone());
+    let original = receive();
+    assert!(service.note_room_options_failure(original.0, http::CommandFailure::Retryable, now));
+    service.poll_room_options(now + Duration::from_secs(1));
+    assert!(input.try_recv().is_err());
+    service.poll_room_options(now + Duration::from_secs(2));
+    assert_eq!(receive(), original);
+    assert!(service.note_room_options_failure(
+        original.0,
+        http::CommandFailure::Retryable,
+        now + Duration::from_secs(2)
+    ));
+    service.poll_room_options(now + Duration::from_secs(5));
+    assert!(input.try_recv().is_err());
+    service.poll_room_options(now + Duration::from_secs(6));
+    assert_eq!(receive(), original);
+    assert!(
+        service
+            .complete_room_publication(original.0, &MatchSession::default())
+            .is_none()
+    );
+    service.poll_room_options(now + Duration::from_secs(90));
+    assert!(input.try_recv().is_err());
+
+    service.publish_room_options(options.clone());
+    let superseded = receive();
+    assert!(service.note_room_options_failure(superseded.0, http::CommandFailure::Retryable, now));
+    let mut changed = options.clone();
+    changed.launch.options.short_game = !changed.launch.options.short_game;
+    service.publish_room_options(changed);
+    let latest = receive();
+    assert_ne!(superseded, latest);
+    assert!(
+        service
+            .complete_room_publication(superseded.0, &MatchSession::default())
+            .is_none()
+    );
+    assert!(service.is_room_publication(latest.0));
+    service.poll_room_options(now + Duration::from_secs(90));
+    assert!(input.try_recv().is_err());
+    assert!(service.note_room_options_failure(latest.0, http::CommandFailure::Retryable, now));
+    assert!(!service.note_room_options_failure(
+        latest.0,
+        http::CommandFailure::InvalidOptions,
+        now
+    ));
+    service.poll_room_options(now + Duration::from_secs(90));
+    assert!(input.try_recv().is_err());
+    service.publish_room_options(options);
+    let leaving = receive();
+    assert!(service.note_room_options_failure(leaving.0, http::CommandFailure::Retryable, now));
+    service.room.stop_waiting();
+    service.poll_room_options(now + Duration::from_secs(90));
+    assert!(input.try_recv().is_err());
+}
+
+#[test]
+fn a_legacy_reply_can_only_retry_its_unchanged_publication_once() {
+    let (mut service, input, _) = control_service(None);
+    let options: wire::Options = serde_json::from_value(
+        crate::test_fixture::json("tests/fixtures/lobby/options.json")["rooms"]["cooperative"]
+            .clone(),
+    )
+    .unwrap();
+    let publish = |service: &mut LiveService| {
+        service.publish_room_options(options.clone());
+        let http::Request::Command { id, payload, .. } = input.try_recv().unwrap() else {
+            panic!("expected the room options");
+        };
+        (id, payload["options"].clone())
+    };
+    let (old, _) = publish(&mut service);
+    let (latest, sent) = publish(&mut service);
+    assert!(!service.take_legacy_refusal(old, false, || Some(sent.clone())));
+    assert!(!service.take_legacy_refusal(latest, true, || Some(sent.clone())));
+    let (edited, mut other) = publish(&mut service);
+    other["launch"]["options"]["short_game"] = json!(!options.launch.options.short_game);
+    assert!(!service.take_legacy_refusal(edited, false, || Some(other)));
+    let (unchanged, sent) = publish(&mut service);
+    assert!(service.take_legacy_refusal(unchanged, false, || Some(sent.clone())));
+    assert!(!service.take_legacy_refusal(unchanged, false, || Some(sent)));
+}
+
+#[test]
+fn host_options_need_one_map_start_per_playing_team() {
+    let cases = crate::test_fixture::json("tests/fixtures/lobby/options.json");
+    let mut room: wire::Options =
+        serde_json::from_value(cases["rooms"]["fifteen_teams_of_thirty"].clone()).unwrap();
+    assert!(check_map_capacity(&room).is_ok());
+    room.map_metadata.player_capacity = 14;
+    assert_eq!(check_map_capacity(&room).unwrap_err().0, 14);
+}
+
+/// A launcher's game finishes with its result and whether every opponent
+/// left, which a launcher's own game service may take. VERA20k Online's
+/// lobby refuses that field (docs/en/lobby-protocol.md), so the finish goes
+/// again without it, under the same request ID, and keeps the rest.
+#[test]
+fn a_launchers_game_finishes_again_without_what_the_lobby_refuses() {
+    let (mut service, _input, _output) = control_service(Some("m"));
+    service.spawned = true;
+    service.finish_result = Some("won");
+    service.finish_opponents_left = true;
+    service.network_quality = Some(json!({"frames": 1}));
+    let now = Instant::now();
+    service.begin_finish(now);
+    let sent = |service: &LiveService| {
+        let finish = service.finishing.as_ref().expect("a finish");
+        (finish.request_id, finish.payload.clone())
+    };
+    let (id, payload) = sent(&service);
+    assert_eq!(
+        payload,
+        json!({"match_id": "m", "network_quality": {"frames": 1}, "result": "won",
+               "opponents_left": true})
+    );
+    assert!(!service.finish_failed(id, http::CommandFailure::Rejected(0x8000_4005), now));
+    assert_eq!(
+        sent(&service),
+        (
+            id,
+            json!({"match_id": "m", "network_quality": {"frames": 1}, "result": "won"})
+        )
+    );
+}
+
+#[test]
+fn a_launchers_game_with_back_to_room_keeps_back_to_room_across_retry() {
+    let (mut service, _input, _output) = control_service(Some("m"));
+    service.spawned = true;
+    service.back_to_room = true;
+    service.finish_result = Some("won");
+    service.finish_opponents_left = false;
+    let now = Instant::now();
+    service.begin_finish(now);
+    let finish = service.finishing.as_ref().expect("a finish");
+    let id = finish.request_id;
+    assert_eq!(
+        finish.payload,
+        json!({"match_id": "m", "back_to_room": true, "result": "won", "opponents_left": false})
+    );
+    assert!(!service.finish_failed(id, http::CommandFailure::Rejected(0x8000_4005), now));
+    let first_retry = service.finishing.as_ref().expect("retried finish");
+    assert_eq!(
+        first_retry.payload,
+        json!({"match_id": "m", "back_to_room": true, "result": "won"})
+    );
+    assert_eq!(
+        first_retry.next_attempt, now,
+        "schema-adaptation retry after stripping opponents_left must run immediately without 2s backoff"
+    );
+    assert!(
+        service.back_to_room,
+        "spawned service keeps back_to_room so poll_spawned_exit never sends leave after finish"
+    );
+    // An older lobby that also refuses `back_to_room` strips it cleanly on the next retry
+    // and returns true to signal that the room will not be kept.
+    assert!(service.finish_failed(id, http::CommandFailure::Rejected(0x8000_4005), now));
+    let second_retry = service.finishing.as_ref().expect("second retried finish");
+    assert_eq!(
+        second_retry.payload,
+        json!({"match_id": "m", "result": "won"})
+    );
+    assert_eq!(second_retry.next_attempt, now);
+}
+
+#[test]
+fn spawned_exit_cleanup_handles_rematch_pending_abort_resume_and_quick_match() {
+    use crate::app::external_launch::ExternalMatchResult;
+    use super::match_start::begin_spawned_exit_cleanup;
+
+    let now = Instant::now();
+    let pending = |match_id: &str, resume_pings: Option<Vec<i32>>| PendingStart {
+        match_id: match_id.into(),
+        host_name: "Host".into(),
+        transport: None,
+        deadline: now + Duration::from_secs(30),
+        relay_acknowledged: false,
+        relay_reported: false,
+        probes_started: false,
+        latencies_reported: false,
+        resume_pings,
+        report: None,
+    };
+
+    // 1. Admitted custom room match (`back_to_room=true`) sends finish with back_to_room and result.
+    let (mut service, _in, _out) = control_service(Some("m-admitted"));
+    service.spawned = true;
+    service.back_to_room = true;
+    begin_spawned_exit_cleanup(&mut service, ExternalMatchResult::Won, true, now);
+    assert_eq!(
+        service.finishing.as_ref().expect("finish").payload,
+        json!({"match_id": "m-admitted", "back_to_room": true, "result": "won", "opponents_left": true})
+    );
+    assert!(service.leaving.is_none());
+
+    // 2. Fresh custom room start failing/closing during admission aborts pending via finish without leave.
+    let (mut service, _in, _out) = control_service(None);
+    service.spawned = true;
+    service.back_to_room = true;
+    service.pending = Some(pending("m-pending", None));
+    begin_spawned_exit_cleanup(&mut service, ExternalMatchResult::Quit, false, now);
+    assert!(service.pending.is_none());
+    assert_eq!(
+        service.finishing.as_ref().expect("pending abort finish").payload,
+        json!({"match_id": "m-pending", "back_to_room": true, "result": "quit", "opponents_left": false})
+    );
+    assert!(service.leaving.is_none());
+
+    // 3. Resumed custom room start failing/closing during admission must NOT forfeit via finish or leave.
+    let (mut service, _in, _out) = control_service(None);
+    service.spawned = true;
+    service.back_to_room = true;
+    service.pending = Some(pending("m-resumed", Some(vec![24, 32])));
+    begin_spawned_exit_cleanup(&mut service, ExternalMatchResult::Quit, false, now);
+    assert!(service.pending.is_none());
+    assert!(service.finishing.is_none());
+    assert!(service.leaving.is_none());
+
+    // 4. Custom room after start_rejected (no match_id, no pending) exits without leaving the room.
+    let (mut service, _in, _out) = control_service(None);
+    service.spawned = true;
+    service.back_to_room = true;
+    begin_spawned_exit_cleanup(&mut service, ExternalMatchResult::Quit, false, now);
+    assert!(service.finishing.is_none());
+    assert!(service.leaving.is_none());
+
+    // 5. Quick Match (`back_to_room=false`) failed admission sends leave.
+    let (mut service, _in, _out) = control_service(None);
+    service.spawned = true;
+    service.back_to_room = false;
+    begin_spawned_exit_cleanup(&mut service, ExternalMatchResult::Quit, false, now);
+    assert!(service.finishing.is_none());
+    assert!(service.leaving.is_some());
+
+    // 6. Spawned watch sends neither finish nor leave.
+    let (mut service, _in, _out) = control_service(Some("m-watch"));
+    service.spawned = true;
+    service.spawned_watch = Some("m-watch".into());
+    begin_spawned_exit_cleanup(&mut service, ExternalMatchResult::Quit, false, now);
+    assert!(service.finishing.is_none());
+    assert!(service.leaving.is_none());
+}
